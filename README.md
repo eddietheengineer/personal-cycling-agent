@@ -187,7 +187,7 @@ src/
 
 ## Requirements
 
-- Python 3.10+
+- Python 3.12+
 - Garmin Connect account
 - Home Assistant (for add-on mode) or local Python environment (for standalone)
 - Optional: OpenAI / Anthropic API key for AI insights

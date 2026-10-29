@@ -8,7 +8,7 @@ set -e
 # ── Detect environment ───────────────────────────────────────────────
 # HA Supervisor sets HASSIO_INGRESS_ENTRY when ingress is enabled.
 # Also check for /data directory (HA always mounts persistent /data).
-# bashio is NOT available in custom images (python:3.12-slim base).
+# bashio is NOT available in custom images (python:3.15-slim base).
 if [ -n "${HASSIO_INGRESS_ENTRY}" ] || [ -d "/data" ]; then
     DATA_DIR="/data"
     HA_MODE=true
