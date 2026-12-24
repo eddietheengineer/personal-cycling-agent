@@ -189,6 +189,32 @@ class TestMapPageRouteData:
         app2 = AppTest.from_file(VISUALIZE_PATH)
         _go(app2, "Map")
         assert not app2.exception
+        # A chart must actually be rendered, not just no exception.
+        assert len(app2.get("plotly_chart")) >= 1
+
+    @patch("geopy.geocoders.Nominatim.geocode")
+    def test_route_data_with_mapbox_token_still_renders(self, mock_geocode, app):
+        """MAPBOX_TOKEN set must not crash: Plotly 7 removed scatter_mapbox."""
+        mock_loc = MagicMock()
+        mock_loc.latitude = 38.2527
+        mock_loc.longitude = -85.7585
+        mock_geocode.return_value = mock_loc
+
+        from src.db.store import CyclingDB
+        vault = os.environ["CYCLING_AGENT_VAULT"]
+        db = CyclingDB(str(Path(vault) / "data" / "cycling_agent.sqlite"))
+        db.conn.execute(
+            "INSERT INTO activity_routes (activity_id, latitude, longitude, sequence) VALUES (?, ?, ?, ?)",
+            ("test-ride-1", 38.25, -85.75, 0),
+        )
+        db.conn.commit()
+        db.conn.close()
+
+        with patch.dict(os.environ, {"MAPBOX_TOKEN": "pk.test"}):
+            app2 = AppTest.from_file(VISUALIZE_PATH)
+            _go(app2, "Map")
+        assert not app2.exception
+        assert len(app2.get("plotly_chart")) >= 1
 
 
 class TestMapPageInputs:

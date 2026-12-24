@@ -1600,6 +1600,9 @@ def _render_map():
     ).fetchall()
 
     df = pd.DataFrame(points, columns=["lat", "lon", "activity_id"])
+    if df.empty:
+        st.info(f"No routes found within {radius_miles} mi of {city}.")
+        return
 
     # Stats
     col1, col2, col3 = st.columns(3)
@@ -1607,41 +1610,38 @@ def _render_map():
     col2.metric("Total Points", len(df))
     col3.metric("Coverage", f"{radius_miles} mi radius")
 
-    # Render map — use scatter_mapbox if token available, fallback to scatter_geo
-    mapbox_token = os.environ.get("MAPBOX_TOKEN", "")
+    # Bin points into ~1.1 km cells and weight by visit count. Plotting
+    # every raw point (millions across the vault) makes the chart unusable;
+    # the density map only needs one weighted cell per location.
+    cell = 0.01
+    binned = (
+        df.assign(
+            _cell_lat=(df["lat"] // cell).astype(int),
+            _cell_lon=(df["lon"] // cell).astype(int),
+        )
+        .groupby(["_cell_lat", "_cell_lon"], as_index=False)
+        .agg(lat=("lat", "mean"), lon=("lon", "mean"), count=("lat", "size"))
+    )
 
-    if mapbox_token:
-        fig = px.scatter_mapbox(
-            df,
-            lat="lat",
-            lon="lon",
-            color="lat",
-            color_continuous_scale="Hot",
-            title=f"Route Heatmap — {city} ({len(matching_ids)} activities)",
-            hover_data={"activity_id": True},
-            opacity=0.6,
-        )
-        fig.update_layout(
-            mapbox={"accesstoken": mapbox_token, "style": "open-street-map", "center": {"lat": center_lat, "lon": center_lon}, "zoom": 8},
-            margin={"r": 0, "t": 40, "l": 0, "b": 0},
-            height=600,
-        )
-    else:
-        fig = px.scatter_geo(
-            df,
-            lat="lat",
-            lon="lon",
-            color="lat",
-            color_continuous_scale="Hot",
-            title=f"Route Heatmap — {city} ({len(matching_ids)} activities) [no Mapbox token]",
-            hover_data={"activity_id": True},
-            opacity=0.6,
-            scope="usa",
-        )
-        fig.update_layout(
-            margin={"r": 0, "t": 40, "l": 0, "b": 0},
-            height=600,
-        )
+    # Zoom so the requested radius roughly fills the viewport.
+    zoom = max(5, min(12, int(round(11 - math.log2(radius_miles / 10)))))
+
+    # density_map (MapLibre) is the Plotly 7 heatmap: no Mapbox token
+    # needed, centered/zoomed on the geocoded city.
+    fig = px.density_map(
+        binned,
+        lat="lat",
+        lon="lon",
+        z="count",
+        color_continuous_scale="Hot",
+        center={"lat": center_lat, "lon": center_lon},
+        zoom=zoom,
+        radius=20,
+        title=f"Route Heatmap — {city} ({len(matching_ids)} activities)",
+        hover_data={"count": True},
+        opacity=0.8,
+    )
+    fig.update_layout(margin={"r": 0, "t": 40, "l": 0, "b": 0}, height=600)
 
     st.plotly_chart(fig, width="stretch")
 

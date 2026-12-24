@@ -9,7 +9,7 @@ batch pipeline stays decoupled from the API client.
 
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -71,6 +71,8 @@ class FitParseResult:
     max_power: float | None
     # Optional: power meter device info (only set by _fetch_activity_streams)
     power_meter: str | None = None
+    # GPS route points in record order, as (latitude, longitude) degrees.
+    route_points: list[tuple[float, float]] = field(default_factory=list)
 
 
 def _parse_fit_frames(fit_path: "Path", extract_power_meter: bool = False) -> FitParseResult | None:
@@ -87,6 +89,7 @@ def _parse_fit_frames(fit_path: "Path", extract_power_meter: bool = False) -> Fi
     cadence_values: list[tuple[float, float]] = []
     speed_values: list[tuple[float, float]] = []
     altitude_values: list[tuple[float, float]] = []
+    route_points: list[tuple[float, float]] = []
 
     first_ts: float | None = None
 
@@ -172,6 +175,18 @@ def _parse_fit_frames(fit_path: "Path", extract_power_meter: bool = False) -> Fi
             if frame.name != "record":
                 continue
 
+            # GPS position: FIT stores position_lat/long as semicircles
+            # (2**31 semicircles = 180 degrees), not 1e7-scaled degrees.
+            lat_field = _get_field(frame, "position_lat")
+            lon_field = _get_field(frame, "position_long")
+            if (
+                lat_field is not None and lat_field.value is not None
+                and lon_field is not None and lon_field.value is not None
+            ):
+                route_points.append(
+                    (lat_field.value * 180 / 2**31, lon_field.value * 180 / 2**31)
+                )
+
             ts_field = _get_field(frame, "timestamp")
             if ts_field is None or ts_field.value is None:
                 continue
@@ -226,6 +241,7 @@ def _parse_fit_frames(fit_path: "Path", extract_power_meter: bool = False) -> Fi
         avg_power=avg_power,
         max_power=max_power,
         power_meter=power_meter,
+        route_points=route_points,
     )
 
 
@@ -421,6 +437,15 @@ def _fetch_activity_streams(
         if result is None:
             logger.warning("fitdecode not installed — cannot parse FIT files")
             return 0
+
+        # Store GPS route points (use garmin_ prefix to match activities table).
+        # Done before the no-stream early return below: a GPS-only record
+        # still feeds the Map heatmap.
+        if result.route_points:
+            try:
+                db.store_routes(f"garmin_{activity_id}", result.route_points)
+            except Exception as e:
+                logger.warning(f"Failed to store route points for {activity_id}: {e}")
 
         # Store power meter info in activities table (use garmin_ prefix to match activities table)
         if result.power_meter is not None:
@@ -925,6 +950,13 @@ def _parse_fit_file(
     if result is None:
         logger.warning("fitdecode not installed — cannot parse FIT files")
         return 0
+
+    # Store GPS route points so Reparse FIT also (re)builds the Map heatmap.
+    if result.route_points:
+        try:
+            db.store_routes(f"garmin_{activity_id}", result.route_points)
+        except Exception as e:
+            logger.warning(f"Failed to store route points for {activity_id}: {e}")
 
     # Store raw FIT session metrics (immutable, append-only)
     try:

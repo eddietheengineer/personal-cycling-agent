@@ -283,8 +283,8 @@ def sync_routes_from_fit(db: CyclingDB, raw_dir: Path | None = None) -> dict[str
     """Parse FIT files and store GPS route data in the database.
 
     Scans raw_dir for .fit files, extracts position_lat/position_long from
-    record messages, converts from FIT integer format (divide by 1E7), and
-    stores the route points via db.store_routes().
+    record messages, converts from FIT semicircles (2**31 = 180 degrees),
+    and stores the route points via db.store_routes().
 
     Args:
         db: An open CyclingDB instance.
@@ -353,8 +353,9 @@ def sync_routes_from_fit(db: CyclingDB, raw_dir: Path | None = None) -> dict[str
             except KeyError:
                 lon_field = None
             if lat_field is not None and lat_field.value is not None and lon_field is not None and lon_field.value is not None:
-                lat = lat_field.value / 1e7
-                lon = lon_field.value / 1e7
+                # FIT position_lat/long are semicircles: 2**31 = 180 degrees.
+                lat = lat_field.value * 180 / 2**31
+                lon = lon_field.value * 180 / 2**31
                 points.append((lat, lon))
 
         if not points:

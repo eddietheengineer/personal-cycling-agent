@@ -379,6 +379,74 @@ class TestFitFieldParsing:
             # fit_duration = 4500000/1000 = 4500.0s; stored as 4500.0*1000 = 4500000.0 ms
             assert stored_data["total_elapsed_time_ms"] == 4500000.0
 
+    def test_parse_fit_frames_extracts_gps_route_points(self):
+        """_parse_fit_frames converts position_lat/long (semicircles) to degrees."""
+        from datetime import datetime
+
+        frames = [
+            MockFitDataMessage("record", {
+                "timestamp": MockFitField(datetime(2025, 1, 1, 12, 0, 0)),
+                "position_lat": MockFitField(456340275),
+                "position_long": MockFitField(-1023037349),
+            }),
+            MockFitDataMessage("record", {
+                "timestamp": MockFitField(datetime(2025, 1, 1, 12, 0, 1)),
+                "position_lat": MockFitField(456459580),
+                "position_long": MockFitField(-1022918044),
+            }),
+            # No GPS on this record: skipped, not an error.
+            MockFitDataMessage("record", {
+                "timestamp": MockFitField(datetime(2025, 1, 1, 12, 0, 2)),
+            }),
+        ]
+
+        with patch("src.ingestion.garmin_pipeline.fitdecode") as mock_fitdecode:
+            mock_fitdecode.FitReader.return_value = MockFitReader(frames)
+            mock_fitdecode.FitDataMessage = MockFitDataMessage
+
+            from src.ingestion.garmin_pipeline import _parse_fit_frames
+
+            result = _parse_fit_frames(Path("/fake/activity.fit"))
+
+        assert result is not None
+        assert len(result.route_points) == 2
+        for (lat, lon), (exp_lat, exp_lon) in zip(
+            result.route_points, [(38.25, -85.75), (38.26, -85.74)]
+        ):
+            assert lat == pytest.approx(exp_lat)
+            assert lon == pytest.approx(exp_lon)
+
+    def test_parse_fit_file_stores_route_points(self, mock_db):
+        """_parse_fit_file persists GPS points via db.store_routes."""
+        from datetime import datetime
+
+        frames = [
+            MockFitDataMessage("record", {
+                "timestamp": MockFitField(datetime(2025, 1, 1, 12, 0, 0)),
+                "position_lat": MockFitField(456340275),
+                "position_long": MockFitField(-1023037349),
+            }),
+        ]
+
+        with patch("src.ingestion.garmin_pipeline.fitdecode") as mock_fitdecode:
+            mock_fitdecode.FitReader.return_value = MockFitReader(frames)
+            mock_fitdecode.FitDataMessage = MockFitDataMessage
+
+            from src.ingestion.garmin_pipeline import _parse_fit_file
+
+            _parse_fit_file(
+                activity_id=12345,
+                fit_path=Path("/fake/activity.fit"),
+                db=mock_db,
+            )
+
+        mock_db.store_routes.assert_called_once()
+        stored = mock_db.store_routes.call_args[0]
+        assert stored[0] == "garmin_12345"
+        assert len(stored[1]) == 1
+        assert stored[1][0][0] == pytest.approx(38.25)
+        assert stored[1][0][1] == pytest.approx(-85.75)
+
     def test_parse_fit_file_with_integer_ms_value(self, mock_db):
         """Integer millisecond values should be handled correctly."""
         frames = [
