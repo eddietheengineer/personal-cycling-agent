@@ -1659,6 +1659,40 @@ def _heatmap_traces(df):
     return traces
 
 
+def _map_cache_path():
+    """Disk cache for the rendered heatmap, persisted in the vault."""
+    return config.vault_path() / "map_cache.pkl"
+
+
+def _read_map_cache(key):
+    """Return the cached heatmap payload for *key*, or None on miss/corruption."""
+    import pickle
+
+    try:
+        with open(_map_cache_path(), "rb") as f:
+            payload = pickle.load(f)
+        if isinstance(payload, dict) and payload.get("key") == key:
+            return payload
+    except Exception:
+        pass
+    return None
+
+
+def _write_map_cache(key, payload):
+    """Persist the heatmap payload atomically; failures are non-fatal."""
+    import pickle
+
+    try:
+        path = _map_cache_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        with open(tmp, "wb") as f:
+            pickle.dump({"key": key, **payload}, f, protocol=pickle.HIGHEST_PROTOCOL)
+        tmp.replace(path)
+    except OSError:
+        pass
+
+
 def _render_map():
     """Render a map tab with heatmap of route activity."""
     import math
@@ -1693,15 +1727,41 @@ def _render_map():
     except FileNotFoundError:
         st.info("No route data found. Run --sync-routes first.")
         return
-    df, raw_count, n_activities, n_total = _load_heatmap_points(
+
+    # Disk cache: the rendered heatmap is saved in the vault and reused
+    # until the DB changes (a new activity sync bumps its mtime/size),
+    # so restarts and reruns don't rebuild it from scratch.
+    cache_key = (
         db_path, stat.st_mtime_ns, stat.st_size,
         round(center_lat, 4), round(center_lon, 4), radius_miles,
     )
+    cached = _read_map_cache(cache_key)
+    if cached is not None:
+        df = cached["df"]
+        raw_count = cached["raw_count"]
+        n_activities = cached["n_activities"]
+        n_total = cached["n_total"]
+        trace_data = cached["trace_data"]
+    else:
+        df, raw_count, n_activities, n_total = _load_heatmap_points(
+            db_path, stat.st_mtime_ns, stat.st_size,
+            round(center_lat, 4), round(center_lon, 4), radius_miles,
+        )
+        trace_data = _heatmap_traces(df) if not df.empty else []
+        if trace_data:
+            _write_map_cache(cache_key, {
+                "df": df, "raw_count": raw_count,
+                "n_activities": n_activities, "n_total": n_total,
+                "trace_data": trace_data,
+            })
     if df.empty:
         if n_total == 0:
             st.info("No route data found. Run --sync-routes first.")
         else:
             st.info(f"No routes found within {radius_miles} mi of {city}.")
+        return
+    if not trace_data:
+        st.info(f"No routes found within {radius_miles} mi of {city}.")
         return
 
     # Stats
@@ -1709,15 +1769,6 @@ def _render_map():
     col1.metric("Activities", n_activities)
     col2.metric("Total Points", raw_count)
     col3.metric("Coverage", f"{radius_miles} mi radius")
-
-    # Draw the actual GPS tracks as connected line segments, one trace
-    # per visit-density bucket (quantile-bucketed so colors spread across
-    # the range instead of collapsing onto the linear-scale minimum).
-    # Cached: reruns rebuild only the (cheap) Figure, not the segments.
-    trace_data = _heatmap_traces(df)
-    if not trace_data:
-        st.info(f"No routes found within {radius_miles} mi of {city}.")
-        return
     traces = [
         go.Scattermap(
             lat=lats, lon=lons, mode="lines",
