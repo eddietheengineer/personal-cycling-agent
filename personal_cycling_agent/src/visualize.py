@@ -1610,37 +1610,43 @@ def _render_map():
     col2.metric("Total Points", len(df))
     col3.metric("Coverage", f"{radius_miles} mi radius")
 
-    # Bin points into ~1.1 km cells and weight by visit count. Plotting
-    # every raw point (millions across the vault) makes the chart unusable;
-    # the density map only needs one weighted cell per location.
-    cell = 0.01
-    binned = (
-        df.assign(
-            _cell_lat=(df["lat"] // cell).astype(int),
-            _cell_lon=(df["lon"] // cell).astype(int),
-        )
-        .groupby(["_cell_lat", "_cell_lon"], as_index=False)
-        .agg(lat=("lat", "mean"), lon=("lon", "mean"), count=("lat", "size"))
+    # Plot the actual GPS tracks: every point along every route, colored
+    # by how many times that stretch was ridden (Strava-style heatmap).
+    # Thin each activity to at most 400 points so the chart stays usable
+    # while still tracing the full track (raw points are ~1/sec).
+    sizes = df.groupby("activity_id")["lat"].transform("size")
+    step = (sizes + 399) // 400
+    rank = df.groupby("activity_id").cumcount()
+    df = df[rank % step == 0]
+
+    # Visit density per ~220 m cell, applied back to each point so the
+    # track itself is colored: blue = ridden once, red = ridden often.
+    cell = 0.002
+    df = df.assign(
+        _cell_lat=(df["lat"] // cell).astype(int),
+        _cell_lon=(df["lon"] // cell).astype(int),
     )
+    df["visits"] = df.groupby(["_cell_lat", "_cell_lon"])["lat"].transform("size")
+    df = df.drop(columns=["_cell_lat", "_cell_lon"])
 
     # Zoom so the requested radius roughly fills the viewport.
     zoom = max(5, min(12, int(round(11 - math.log2(radius_miles / 10)))))
 
-    # density_map (MapLibre) is the Plotly 7 heatmap: no Mapbox token
-    # needed, centered/zoomed on the geocoded city.
-    fig = px.density_map(
-        binned,
+    # scatter_map (MapLibre) is the Plotly 7 map: no Mapbox token needed,
+    # centered/zoomed on the geocoded city.
+    fig = px.scatter_map(
+        df,
         lat="lat",
         lon="lon",
-        z="count",
-        color_continuous_scale="Hot",
+        color="visits",
+        color_continuous_scale="Jet",
         center={"lat": center_lat, "lon": center_lon},
         zoom=zoom,
-        radius=20,
         title=f"Route Heatmap — {city} ({len(matching_ids)} activities)",
-        hover_data={"count": True},
-        opacity=0.8,
+        hover_data={"activity_id": True, "visits": True},
+        opacity=0.7,
     )
+    fig.update_traces(marker=dict(size=4))
     fig.update_layout(margin={"r": 0, "t": 40, "l": 0, "b": 0}, height=600)
 
     st.plotly_chart(fig, width="stretch")

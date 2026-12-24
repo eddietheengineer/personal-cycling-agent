@@ -193,6 +193,50 @@ class TestMapPageRouteData:
         assert len(app2.get("plotly_chart")) >= 1
 
     @patch("geopy.geocoders.Nominatim.geocode")
+    def test_track_plots_all_gps_points_not_startpoint(self, mock_geocode, app):
+        """Every GPS point along a track is plotted, not just its start."""
+        import base64
+        import json
+
+        import numpy as np
+
+        mock_loc = MagicMock()
+        mock_loc.latitude = 38.2527
+        mock_loc.longitude = -85.7585
+        mock_geocode.return_value = mock_loc
+
+        from src.db.store import CyclingDB
+        vault = os.environ["CYCLING_AGENT_VAULT"]
+        db = CyclingDB(str(Path(vault) / "data" / "cycling_agent.sqlite"))
+        for i in range(50):
+            db.conn.execute(
+                "INSERT INTO activity_routes (activity_id, latitude, longitude, sequence) VALUES (?, ?, ?, ?)",
+                ("garmin_1", 38.25 + i * 0.001, -85.75 + i * 0.001, i),
+            )
+        db.conn.commit()
+        db.conn.close()
+
+        app2 = AppTest.from_file(VISUALIZE_PATH)
+        _go(app2, "Map")
+        assert not app2.exception
+        assert len(app2.get("plotly_chart")) == 1
+
+        def _decode(v):
+            if isinstance(v, dict) and "bdata" in v:
+                return np.frombuffer(
+                    base64.b64decode(v["bdata"]), dtype=np.dtype(v["dtype"])
+                ).tolist()
+            return v
+
+        spec = json.loads(app2.get("plotly_chart")[0].proto.spec)
+        trace = spec["data"][0]
+        assert trace["type"] == "scattermap"
+        lat = _decode(trace["lat"])
+        assert len(lat) == 50
+        assert min(lat) == pytest.approx(38.25)
+        assert max(lat) == pytest.approx(38.299)
+
+    @patch("geopy.geocoders.Nominatim.geocode")
     def test_route_data_with_mapbox_token_still_renders(self, mock_geocode, app):
         """MAPBOX_TOKEN set must not crash: Plotly 7 removed scatter_mapbox."""
         mock_loc = MagicMock()
