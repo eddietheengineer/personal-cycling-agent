@@ -1535,6 +1535,125 @@ def _geocode_city(city: str) -> tuple[float, float] | None:
     return cache.get(city)
 
 
+@st.cache_data(show_spinner=False)
+def _load_heatmap_points(db_path, db_mtime_ns, db_size, center_lat, center_lon, radius_miles):
+    """Load thinned GPS points with per-point visit density for the heatmap.
+
+    Cached on (db_path, mtime, size, center, radius): Streamlit reruns the
+    whole script on every widget interaction, so this must not rescan the
+    route table each time. A sync that writes to the DB changes its mtime
+    and busts the cache. Returns (df, raw_point_count, n_activities).
+    """
+    import math
+    import sqlite3
+
+    radius_km = radius_miles * MILES_TO_KM
+    # Bounding box is a superset of the radius circle; filtering in SQL
+    # keeps most points out of Python entirely.
+    lat_delta = radius_km / 111.19
+    cos_lat = math.cos(math.radians(center_lat))
+    lon_delta = lat_delta / cos_lat if abs(cos_lat) > 1e-6 else 180.0
+
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        centroids = conn.execute(
+            "SELECT activity_id, AVG(latitude), AVG(longitude) FROM activity_routes GROUP BY activity_id"
+        ).fetchall()
+        center_lat_rad = math.radians(center_lat)
+        center_lon_rad = math.radians(center_lon)
+        matching_ids = []
+        for activity_id, c_lat, c_lon in centroids:
+            if c_lat is None or c_lon is None:
+                continue
+            dlat = math.radians(c_lat) - center_lat_rad
+            dlon = math.radians(c_lon) - center_lon_rad
+            a = math.sin(dlat / 2) ** 2 + math.cos(center_lat_rad) * math.cos(math.radians(c_lat)) * math.sin(dlon / 2) ** 2
+            if EARTH_RADIUS_KM * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a)) <= radius_km:
+                matching_ids.append(activity_id)
+        if not matching_ids:
+            return pd.DataFrame(columns=["lat", "lon", "activity_id", "visits"]), 0, 0, len(centroids)
+        placeholders = ",".join(["?"] * len(matching_ids))
+        points = conn.execute(
+            f"SELECT latitude, longitude, activity_id FROM activity_routes "
+            f"WHERE activity_id IN ({placeholders}) "
+            f"AND latitude BETWEEN ? AND ? AND longitude BETWEEN ? AND ? "
+            f"ORDER BY activity_id, sequence",
+            (*matching_ids, center_lat - lat_delta, center_lat + lat_delta,
+             center_lon - lon_delta, center_lon + lon_delta),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    df = pd.DataFrame(points, columns=["lat", "lon", "activity_id"])
+    raw_count = len(df)
+    if df.empty:
+        return df, 0, len(matching_ids), len(centroids)
+
+    # Visit density per ~220 m cell, computed on the FULL point set so
+    # frequently-ridden roads stand out, then thinned to <=200 points
+    # per activity (raw points are ~1/sec) for rendering. Thinning only
+    # affects line resolution, not the density coloring.
+    cell = 0.002
+    df = df.assign(
+        _cell_lat=(df["lat"] // cell).astype(int),
+        _cell_lon=(df["lon"] // cell).astype(int),
+    )
+    df["visits"] = df.groupby(["_cell_lat", "_cell_lon"])["lat"].transform("size")
+    df = df.drop(columns=["_cell_lat", "_cell_lon"])
+    sizes = df.groupby("activity_id")["lat"].transform("size")
+    step = (sizes + 199) // 200
+    rank = df.groupby("activity_id").cumcount()
+    df = df[rank % step == 0].reset_index(drop=True)
+    return df, raw_count, len(matching_ids), len(centroids)
+
+
+@st.cache_data(show_spinner=False)
+def _heatmap_traces(df):
+    """Build (lat, lon, customdata, color, name) line traces from thinned points.
+
+    Segments are runs of 8 thinned points within one activity, bucketed by
+    quantile of mean visit density so colors spread across the range.
+    NaN separators keep separate rides from joining into one line.
+    """
+    import numpy as np
+
+    palette = ["#313695", "#4575b4", "#74add1", "#ffffbf",
+               "#fdae61", "#f46d43", "#d73027", "#a50026"]
+    segments = []  # (mean_visits, lat_array, lon_array, visits_array, activity_id)
+    for activity_id, group in df.groupby("activity_id", sort=False):
+        lats = group["lat"].to_numpy()
+        lons = group["lon"].to_numpy()
+        visits = group["visits"].to_numpy()
+        for start in range(0, len(group), 8):
+            segments.append((
+                float(visits[start:start + 8].mean()),
+                lats[start:start + 8], lons[start:start + 8],
+                visits[start:start + 8], activity_id,
+            ))
+    if not segments:
+        return []
+    means = np.array([s[0] for s in segments])
+    edges = np.unique(np.percentile(means, np.linspace(0, 100, len(palette) + 1)))
+    bucket_of = np.searchsorted(edges, means, side="right") - 1
+    bucket_of = np.clip(bucket_of, 0, len(palette) - 1)
+
+    traces = []
+    for bucket in range(len(palette)):
+        lats, lons, custom = [], [], []
+        for seg, b in zip(segments, bucket_of):
+            if b != bucket:
+                continue
+            if lats:
+                lats.append(float("nan")); lons.append(float("nan")); custom.append(["", 0])
+            lats.extend(seg[1].tolist()); lons.extend(seg[2].tolist())
+            custom.extend([[seg[4], int(v)] for v in seg[3]])
+        if not lats:
+            continue
+        traces.append((lats, lons, custom, palette[bucket],
+                       f"Density bucket {bucket + 1} of {len(palette)}"))
+    return traces
+
+
 def _render_map():
     """Render a map tab with heatmap of route activity."""
     import math
@@ -1554,101 +1673,57 @@ def _render_map():
     center_lat, center_lon = center
     st.info(f"Center: {city} ({center_lat:.4f}, {center_lon:.4f}) — Radius: {radius_miles} mi")
 
-    # Check if any route data exists
-    has_routes = db.conn.execute(
-        "SELECT COUNT(*) FROM activity_routes"
-    ).fetchone()[0]
-    if has_routes == 0:
+    db_path = str(config.db_path("cycling_agent.sqlite"))
+    try:
+        stat = Path(db_path).stat()
+    except FileNotFoundError:
         st.info("No route data found. Run --sync-routes first.")
         return
-
-    # Compute all centroids in a single query
-    centroids = db.conn.execute(
-        "SELECT activity_id, AVG(latitude), AVG(longitude) FROM activity_routes GROUP BY activity_id"
-    ).fetchall()
-
-    if not centroids:
-        st.info("No route data found. Run --sync-routes first.")
-        return
-
-    # Filter matching activities using haversine approximation
-    radius_km = radius_miles * MILES_TO_KM
-    center_lat_rad = math.radians(center_lat)
-    center_lon_rad = math.radians(center_lon)
-    R = EARTH_RADIUS_KM  # Earth radius in km
-
-    matching_ids = []
-    for activity_id, c_lat, c_lon in centroids:
-        if c_lat is None or c_lon is None:
-            continue
-        dlat = math.radians(c_lat) - center_lat_rad
-        dlon = math.radians(c_lon) - center_lon_rad
-        a = math.sin(dlat / 2) ** 2 + math.cos(center_lat_rad) * math.cos(math.radians(c_lat)) * math.sin(dlon / 2) ** 2
-        dist_km = R * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
-        if dist_km <= radius_km:
-            matching_ids.append(activity_id)
-
-    if not matching_ids:
-        st.info(f"No routes found within {radius_miles} mi of {city}.")
-        return
-
-    # Fetch all points for matching activities in a single query
-    placeholders = ",".join(["?"] * len(matching_ids))
-    points = db.conn.execute(
-        f"SELECT latitude, longitude, activity_id FROM activity_routes WHERE activity_id IN ({placeholders}) ORDER BY activity_id, sequence",
-        matching_ids,
-    ).fetchall()
-
-    df = pd.DataFrame(points, columns=["lat", "lon", "activity_id"])
+    df, raw_count, n_activities, n_total = _load_heatmap_points(
+        db_path, stat.st_mtime_ns, stat.st_size,
+        round(center_lat, 4), round(center_lon, 4), radius_miles,
+    )
     if df.empty:
-        st.info(f"No routes found within {radius_miles} mi of {city}.")
+        if n_total == 0:
+            st.info("No route data found. Run --sync-routes first.")
+        else:
+            st.info(f"No routes found within {radius_miles} mi of {city}.")
         return
 
     # Stats
     col1, col2, col3 = st.columns(3)
-    col1.metric("Activities", len(matching_ids))
-    col2.metric("Total Points", len(df))
+    col1.metric("Activities", n_activities)
+    col2.metric("Total Points", raw_count)
     col3.metric("Coverage", f"{radius_miles} mi radius")
 
-    # Plot the actual GPS tracks: every point along every route, colored
-    # by how many times that stretch was ridden (Strava-style heatmap).
-    # Thin each activity to at most 400 points so the chart stays usable
-    # while still tracing the full track (raw points are ~1/sec).
-    sizes = df.groupby("activity_id")["lat"].transform("size")
-    step = (sizes + 399) // 400
-    rank = df.groupby("activity_id").cumcount()
-    df = df[rank % step == 0]
+    # Draw the actual GPS tracks as connected line segments, one trace
+    # per visit-density bucket (quantile-bucketed so colors spread across
+    # the range instead of collapsing onto the linear-scale minimum).
+    # Cached: reruns rebuild only the (cheap) Figure, not the segments.
+    trace_data = _heatmap_traces(df)
+    if not trace_data:
+        st.info(f"No routes found within {radius_miles} mi of {city}.")
+        return
+    traces = [
+        go.Scattermap(
+            lat=lats, lon=lons, mode="lines",
+            line=dict(width=3, color=color),
+            customdata=custom,
+            hovertemplate="Activity %{customdata[0]}<br>Visits: %{customdata[1]}<extra></extra>",
+            name=name,
+        )
+        for lats, lons, custom, color, name in trace_data
+    ]
 
-    # Visit density per ~220 m cell, applied back to each point so the
-    # track itself is colored: blue = ridden once, red = ridden often.
-    cell = 0.002
-    df = df.assign(
-        _cell_lat=(df["lat"] // cell).astype(int),
-        _cell_lon=(df["lon"] // cell).astype(int),
-    )
-    df["visits"] = df.groupby(["_cell_lat", "_cell_lon"])["lat"].transform("size")
-    df = df.drop(columns=["_cell_lat", "_cell_lon"])
-
-    # Zoom so the requested radius roughly fills the viewport.
     zoom = max(5, min(12, int(round(11 - math.log2(radius_miles / 10)))))
-
-    # scatter_map (MapLibre) is the Plotly 7 map: no Mapbox token needed,
-    # centered/zoomed on the geocoded city.
-    fig = px.scatter_map(
-        df,
-        lat="lat",
-        lon="lon",
-        color="visits",
-        color_continuous_scale="Jet",
-        center={"lat": center_lat, "lon": center_lon},
-        zoom=zoom,
-        title=f"Route Heatmap — {city} ({len(matching_ids)} activities)",
-        hover_data={"activity_id": True, "visits": True},
-        opacity=0.7,
+    fig = go.Figure(data=traces)
+    fig.update_layout(
+        title=f"Route Heatmap — {city} ({n_activities} activities)",
+        map=dict(center={"lat": center_lat, "lon": center_lon}, zoom=zoom),
+        margin={"r": 0, "t": 40, "l": 0, "b": 0},
+        height=600,
+        legend=dict(title="Segment density"),
     )
-    fig.update_traces(marker=dict(size=4))
-    fig.update_layout(margin={"r": 0, "t": 40, "l": 0, "b": 0}, height=600)
-
     st.plotly_chart(fig, width="stretch")
 
 

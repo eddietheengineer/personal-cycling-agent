@@ -229,9 +229,10 @@ class TestMapPageRouteData:
             return v
 
         spec = json.loads(app2.get("plotly_chart")[0].proto.spec)
-        trace = spec["data"][0]
-        assert trace["type"] == "scattermap"
-        lat = _decode(trace["lat"])
+        # Connected line traces (one per density bucket), NaN-separated.
+        assert spec["data"]
+        assert all(t["type"] == "scattermap" and t["mode"] == "lines" for t in spec["data"])
+        lat = [v for t in spec["data"] for v in _decode(t["lat"]) if v is not None and v == v]
         assert len(lat) == 50
         assert min(lat) == pytest.approx(38.25)
         assert max(lat) == pytest.approx(38.299)
