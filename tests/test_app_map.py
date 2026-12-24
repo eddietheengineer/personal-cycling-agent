@@ -189,8 +189,8 @@ class TestMapPageRouteData:
         app2 = AppTest.from_file(VISUALIZE_PATH)
         _go(app2, "Map")
         assert not app2.exception
-        # Stats + zoom controls prove the deck render path was reached
-        # (AppTest cannot see pydeck's custom component).
+        # Stats + zoom controls prove the Leaflet render path was
+        # reached (AppTest cannot see the iframe component).
         assert any(m.label == "Activities" for m in app2.metric)
         assert any(b.label == "+ Zoom in" for b in app2.button)
 

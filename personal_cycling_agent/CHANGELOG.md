@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.7
+
+- **Heatmap rendering fixed**: deck.gl required WebGL2, which many browsers/embedded environments lack, leaving a blank map. The heatmap now uses Leaflet with a canvas renderer (no WebGL), drawing all thinned points as one GeoJSON layer — pan/zoom stays fast at full resolution, with built-in +/- controls and double-click zoom.
+
 ## 1.0.6
 
 - **Heatmap rendered with deck.gl (GPU)**: tracks are now sent once as vector paths and pan/zoom runs natively in WebGL, like Strava's heatmap and Jonathan O'Keeffe's polyline map — no re-render on interaction. Replaces Plotly `Scattermap` traces.

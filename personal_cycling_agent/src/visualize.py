@@ -1800,30 +1800,45 @@ def _render_map():
     if zc3.button("+ Zoom in", key="map_zoom_in", use_container_width=True):
         st.session_state["map_zoom_offset"] = min(4, st.session_state.get("map_zoom_offset", 0) + 1)
 
-    # GPU-rendered deck.gl paths: all thinned points are sent once and
-    # pan/zoom runs natively in WebGL, like Strava's heatmap.
-    import pydeck as pdk
+    # Leaflet (canvas renderer, no WebGL required) draws all thinned
+    # points as one GeoJSON layer, so pan/zoom stays fast at full
+    # resolution, like Strava's heatmap and Jonathan O'Keeffe's
+    # polyline map. Double-click / scroll-wheel zoom work natively.
+    import folium
 
     zoom = max(3, min(16, max(5, min(12, int(round(11 - math.log2(radius_miles / 10))))) + st.session_state.get("map_zoom_offset", 0)))
-    deck = pdk.Deck(
-        layers=[
-            pdk.Layer(
-                "PathLayer",
-                data=path_data,
-                get_color="color",
-                get_width=3,
-                width_units="pixels",
-                pickable=True,
-                auto_highlight=True,
-            )
-        ],
-        initial_view_state=pdk.ViewState(
-            latitude=center_lat, longitude=center_lon, zoom=zoom,
-        ),
-        map_style="https://basemaps.cartocdn.com/gl/positron.json",
-        tooltip={"text": "Activity {activity_id}\nVisits: {visits}"},
+    features = [
+        {
+            "type": "Feature",
+            "properties": {
+                "color": "#%02x%02x%02x" % path["color"][:3],
+                "activity_id": path["activity_id"],
+                "visits": path["visits"],
+            },
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [[lon, lat] for lon, lat in path["path"]],
+            },
+        }
+        for path in path_data
+    ]
+    fmap = folium.Map(
+        location=[center_lat, center_lon],
+        zoom_start=zoom,
+        tiles="OpenStreetMap",
+        prefer_canvas=True,
+        control_scale=True,
     )
-    st.pydeck_chart(deck, use_container_width=True, height=600)
+    folium.GeoJson(
+        {"type": "FeatureCollection", "features": features},
+        style_function=lambda f: {
+            "color": f["properties"]["color"],
+            "weight": 3,
+            "opacity": 0.9,
+        },
+        tooltip=folium.Tooltip("Activity {activity_id} — Visits: {visits}"),
+    ).add_to(fmap)
+    st.components.v1.html(fmap._repr_html_(), height=600, scrolling=False)
 
 
 def _render_profile():
