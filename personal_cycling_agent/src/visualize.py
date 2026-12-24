@@ -1590,9 +1590,10 @@ def _load_heatmap_points(db_path, db_mtime_ns, db_size, center_lat, center_lon, 
         return df, 0, len(matching_ids), len(centroids)
 
     # Visit density per ~220 m cell, computed on the FULL point set so
-    # frequently-ridden roads stand out, then thinned to <=200 points
+    # frequently-ridden roads stand out, then thinned to <=120 points
     # per activity (raw points are ~1/sec) for rendering. Thinning only
-    # affects line resolution, not the density coloring.
+    # affects line resolution, not the density coloring; fewer points
+    # also keeps pan/zoom responsive.
     cell = 0.002
     df = df.assign(
         _cell_lat=(df["lat"] // cell).astype(int),
@@ -1601,7 +1602,7 @@ def _load_heatmap_points(db_path, db_mtime_ns, db_size, center_lat, center_lon, 
     df["visits"] = df.groupby(["_cell_lat", "_cell_lon"])["lat"].transform("size")
     df = df.drop(columns=["_cell_lat", "_cell_lon"])
     sizes = df.groupby("activity_id")["lat"].transform("size")
-    step = (sizes + 199) // 200
+    step = (sizes + 119) // 120
     rank = df.groupby("activity_id").cumcount()
     df = df[rank % step == 0].reset_index(drop=True)
     return df, raw_count, len(matching_ids), len(centroids)
@@ -1611,7 +1612,7 @@ def _load_heatmap_points(db_path, db_mtime_ns, db_size, center_lat, center_lon, 
 def _heatmap_traces(df):
     """Build (lat, lon, customdata, color, name) line traces from thinned points.
 
-    Segments are runs of 8 thinned points within one activity, bucketed by
+    Segments are runs of 16 thinned points within one activity, bucketed by
     quantile of mean visit density so colors spread across the range.
     NaN separators keep separate rides from joining into one line.
     """
@@ -1624,11 +1625,11 @@ def _heatmap_traces(df):
         lats = group["lat"].to_numpy()
         lons = group["lon"].to_numpy()
         visits = group["visits"].to_numpy()
-        for start in range(0, len(group), 8):
+        for start in range(0, len(group), 16):
             segments.append((
-                float(visits[start:start + 8].mean()),
-                lats[start:start + 8], lons[start:start + 8],
-                visits[start:start + 8], activity_id,
+                float(visits[start:start + 16].mean()),
+                lats[start:start + 16], lons[start:start + 16],
+                visits[start:start + 16], activity_id,
             ))
     if not segments:
         return []
@@ -1640,13 +1641,17 @@ def _heatmap_traces(df):
     traces = []
     for bucket in range(len(palette)):
         lats, lons, custom = [], [], []
+        last_activity = None
         for seg, b in zip(segments, bucket_of):
             if b != bucket:
                 continue
-            if lats:
+            # Break the line only when the ride changes; consecutive
+            # segments of the same activity stay connected.
+            if lats and seg[4] != last_activity:
                 lats.append(float("nan")); lons.append(float("nan")); custom.append(["", 0])
             lats.extend(seg[1].tolist()); lons.extend(seg[2].tolist())
             custom.extend([[seg[4], int(v)] for v in seg[3]])
+            last_activity = seg[4]
         if not lats:
             continue
         traces.append((lats, lons, custom, palette[bucket],
@@ -1660,9 +1665,18 @@ def _render_map():
 
     st.subheader("Route Map")
 
-    # Sidebar inputs for geographic filter
-    city = st.text_input("City", value="Louisville, Kentucky")
-    radius_miles = st.slider("Radius (miles)", min_value=10, max_value=500, value=100, step=10)
+    # Sidebar inputs for geographic filter; saved defaults persist
+    # across sessions (map_defaults.json in the vault).
+    from src.config.schedule import load_map_defaults, save_map_defaults
+    saved = load_map_defaults()
+    default_city, default_radius = saved if saved else ("Louisville, Kentucky", 100)
+    city = st.text_input("City", value=default_city, key="map_city")
+    radius_miles = st.slider("Radius (miles)", min_value=10, max_value=500, value=default_radius, step=10, key="map_radius")
+    if saved != (city, radius_miles):
+        try:
+            save_map_defaults(city, radius_miles)
+        except OSError:
+            pass
 
     # Geocode the city
     center = _geocode_city(city)

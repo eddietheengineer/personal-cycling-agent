@@ -122,3 +122,33 @@ def save_weather_location(lat: float, lon: float) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w") as f:
         json.dump({"lat": lat, "lon": lon}, f, indent=2)
+
+
+def _map_defaults_file() -> Path:
+    """Return the path to the map defaults JSON file in the vault."""
+    return vault_path() / "map_defaults.json"
+
+
+def load_map_defaults() -> tuple[str, int] | None:
+    """Load saved Map page defaults (city, radius_miles) from the vault."""
+    path = _map_defaults_file()
+    if not path.exists():
+        return None
+    try:
+        with open(path) as f:
+            data = json.load(f)
+        city = str(data["city"]).strip()
+        radius = int(data["radius_miles"])
+        if not city or not 10 <= radius <= 500:
+            return None
+        return city, radius
+    except (json.JSONDecodeError, OSError, ValueError, TypeError, KeyError):
+        return None
+
+
+def save_map_defaults(city: str, radius_miles: int) -> None:
+    """Persist Map page defaults to the vault."""
+    path = _map_defaults_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w") as f:
+        json.dump({"city": city, "radius_miles": int(radius_miles)}, f, indent=2)
