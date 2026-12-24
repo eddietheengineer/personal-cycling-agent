@@ -1769,6 +1769,20 @@ def _render_map():
     col1.metric("Activities", n_activities)
     col2.metric("Total Points", raw_count)
     col3.metric("Coverage", f"{radius_miles} mi radius")
+
+    # Zoom controls: double-click / scroll-wheel zoom works on the map
+    # itself; these buttons adjust the figure zoom for keyboard/touch
+    # users. Changing city or radius resets the offset.
+    if st.session_state.get("map_view_key") != (city, radius_miles):
+        st.session_state["map_view_key"] = (city, radius_miles)
+        st.session_state["map_zoom_offset"] = 0
+    zc1, zc2, zc3 = st.columns(3)
+    if zc1.button("− Zoom out", key="map_zoom_out", use_container_width=True):
+        st.session_state["map_zoom_offset"] = max(-4, st.session_state.get("map_zoom_offset", 0) - 1)
+    if zc2.button("Reset zoom", key="map_zoom_reset", use_container_width=True):
+        st.session_state["map_zoom_offset"] = 0
+    if zc3.button("+ Zoom in", key="map_zoom_in", use_container_width=True):
+        st.session_state["map_zoom_offset"] = min(4, st.session_state.get("map_zoom_offset", 0) + 1)
     traces = [
         go.Scattermap(
             lat=lats, lon=lons, mode="lines",
@@ -1780,7 +1794,7 @@ def _render_map():
         for lats, lons, custom, color, name in trace_data
     ]
 
-    zoom = max(5, min(12, int(round(11 - math.log2(radius_miles / 10)))))
+    zoom = max(3, min(16, max(5, min(12, int(round(11 - math.log2(radius_miles / 10))))) + st.session_state.get("map_zoom_offset", 0)))
     fig = go.Figure(data=traces)
     fig.update_layout(
         title=f"Route Heatmap — {city} ({n_activities} activities)",

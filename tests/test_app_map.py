@@ -238,6 +238,39 @@ class TestMapPageRouteData:
         assert max(lat) == pytest.approx(38.299)
 
     @patch("geopy.geocoders.Nominatim.geocode")
+    def test_zoom_buttons_change_figure_zoom(self, mock_geocode, app):
+        """+ Zoom in increases the figure's map zoom by one level."""
+        import json
+
+        mock_loc = MagicMock()
+        mock_loc.latitude = 38.2527
+        mock_loc.longitude = -85.7585
+        mock_geocode.return_value = mock_loc
+
+        from src.db.store import CyclingDB
+        vault = os.environ["CYCLING_AGENT_VAULT"]
+        db = CyclingDB(str(Path(vault) / "data" / "cycling_agent.sqlite"))
+        db.conn.execute(
+            "INSERT INTO activity_routes (activity_id, latitude, longitude, sequence) VALUES (?, ?, ?, ?)",
+            ("test-ride-1", 38.25, -85.75, 0),
+        )
+        db.conn.commit()
+        db.conn.close()
+
+        app2 = AppTest.from_file(VISUALIZE_PATH)
+        _go(app2, "Map")
+        assert not app2.exception
+
+        def _zoom(a):
+            spec = json.loads(a.get("plotly_chart")[0].proto.spec)
+            return spec["layout"]["map"]["zoom"]
+
+        base_zoom = _zoom(app2)
+        btn = [b for b in app2.button if b.label == "+ Zoom in"][0]
+        btn.click().run()
+        assert _zoom(app2) == base_zoom + 1
+
+    @patch("geopy.geocoders.Nominatim.geocode")
     def test_route_data_with_mapbox_token_still_renders(self, mock_geocode, app):
         """MAPBOX_TOKEN set must not crash: Plotly 7 removed scatter_mapbox."""
         mock_loc = MagicMock()
