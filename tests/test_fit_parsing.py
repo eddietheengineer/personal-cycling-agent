@@ -410,11 +410,12 @@ class TestFitFieldParsing:
 
         assert result is not None
         assert len(result.route_points) == 2
-        for (lat, lon), (exp_lat, exp_lon) in zip(
+        for (lat, lon, elapsed), (exp_lat, exp_lon) in zip(
             result.route_points, [(38.25, -85.75), (38.26, -85.74)]
         ):
             assert lat == pytest.approx(exp_lat)
             assert lon == pytest.approx(exp_lon)
+        assert [p[2] for p in result.route_points] == pytest.approx([0.0, 1.0])
 
     def test_parse_fit_file_stores_route_points(self, mock_db):
         """_parse_fit_file persists GPS points via db.store_routes."""
@@ -446,6 +447,7 @@ class TestFitFieldParsing:
         assert len(stored[1]) == 1
         assert stored[1][0][0] == pytest.approx(38.25)
         assert stored[1][0][1] == pytest.approx(-85.75)
+        assert stored[1][0][2] == pytest.approx(0.0)
 
     def test_parse_fit_file_with_integer_ms_value(self, mock_db):
         """Integer millisecond values should be handled correctly."""

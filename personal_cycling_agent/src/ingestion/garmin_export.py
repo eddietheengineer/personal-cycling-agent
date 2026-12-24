@@ -341,9 +341,21 @@ def sync_routes_from_fit(db: CyclingDB, raw_dir: Path | None = None) -> dict[str
             counts["without_gps"] += 1
             continue
 
-        # Extract (lat, lon) pairs, converting from FIT integer format
-        points: list[tuple[float, float]] = []
+        # Extract (lat, lon, elapsed_sec) triples, converting from FIT
+        # semicircles (2**31 = 180 degrees).
+        points: list[tuple[float, float, float | None]] = []
+        first_ts: float | None = None
         for rec in records:
+            try:
+                ts_field = rec.get_field("timestamp")
+            except KeyError:
+                ts_field = None
+            elapsed: float | None = None
+            if ts_field is not None and ts_field.value is not None:
+                ts = ts_field.value.timestamp() if hasattr(ts_field.value, "timestamp") else float(ts_field.value)
+                if first_ts is None:
+                    first_ts = ts
+                elapsed = ts - first_ts
             try:
                 lat_field = rec.get_field("position_lat")
             except KeyError:
@@ -353,10 +365,11 @@ def sync_routes_from_fit(db: CyclingDB, raw_dir: Path | None = None) -> dict[str
             except KeyError:
                 lon_field = None
             if lat_field is not None and lat_field.value is not None and lon_field is not None and lon_field.value is not None:
-                # FIT position_lat/long are semicircles: 2**31 = 180 degrees.
-                lat = lat_field.value * 180 / 2**31
-                lon = lon_field.value * 180 / 2**31
-                points.append((lat, lon))
+                points.append((
+                    lat_field.value * 180 / 2**31,
+                    lon_field.value * 180 / 2**31,
+                    elapsed,
+                ))
 
         if not points:
             counts["processed"] += 1

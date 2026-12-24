@@ -1573,27 +1573,67 @@ def _load_heatmap_points(db_path, db_mtime_ns, db_size, center_lat, center_lon, 
         if not matching_ids:
             return pd.DataFrame(columns=["lat", "lon", "activity_id", "visits"]), 0, 0, len(centroids)
         placeholders = ",".join(["?"] * len(matching_ids))
-        points = conn.execute(
-            f"SELECT latitude, longitude, activity_id FROM activity_routes "
-            f"WHERE activity_id IN ({placeholders}) "
-            f"AND latitude BETWEEN ? AND ? AND longitude BETWEEN ? AND ? "
-            f"ORDER BY activity_id, sequence",
-            (*matching_ids, center_lat - lat_delta, center_lat + lat_delta,
-             center_lon - lon_delta, center_lon + lon_delta),
-        ).fetchall()
+        try:
+            points = conn.execute(
+                f"SELECT latitude, longitude, elapsed_sec, activity_id FROM activity_routes "
+                f"WHERE activity_id IN ({placeholders}) "
+                f"AND latitude BETWEEN ? AND ? AND longitude BETWEEN ? AND ? "
+                f"ORDER BY activity_id, sequence",
+                (*matching_ids, center_lat - lat_delta, center_lat + lat_delta,
+                 center_lon - lon_delta, center_lon + lon_delta),
+            ).fetchall()
+            columns = ["lat", "lon", "elapsed", "activity_id"]
+        except sqlite3.OperationalError:
+            # Legacy DBs created before the elapsed_sec column existed.
+            points = conn.execute(
+                f"SELECT latitude, longitude, activity_id FROM activity_routes "
+                f"WHERE activity_id IN ({placeholders}) "
+                f"AND latitude BETWEEN ? AND ? AND longitude BETWEEN ? AND ? "
+                f"ORDER BY activity_id, sequence",
+                (*matching_ids, center_lat - lat_delta, center_lat + lat_delta,
+                 center_lon - lon_delta, center_lon + lon_delta),
+            ).fetchall()
+            columns = ["lat", "lon", "activity_id"]
     finally:
         conn.close()
 
-    df = pd.DataFrame(points, columns=["lat", "lon", "activity_id"])
+    df = pd.DataFrame(points, columns=columns)
+    if "elapsed" not in df:
+        df["elapsed"] = None
     raw_count = len(df)
     if df.empty:
         return df, 0, len(matching_ids), len(centroids)
 
+    # Drop impossible coordinates, then isolated GPS spikes: a point far
+    # from both neighbours while the neighbours are close to each other
+    # is a teleport glitch, not a ride.
+    df = df[(df["lat"].abs() <= 90) & (df["lon"].abs() <= 180) & df["lat"].notna() & df["lon"].notna()]
+    if df.empty:
+        return df, 0, len(matching_ids), len(centroids)
+    df = df.reset_index(drop=True)
+    import numpy as np
+
+    def _dist_m(lat1, lon1, lat2, lon2):
+        lat1, lon1, lat2, lon2 = map(np.radians, (lat1, lon1, lat2, lon2))
+        dlat, dlon = lat2 - lat1, lon2 - lon1
+        a = np.sin(dlat / 2) ** 2 + np.cos(lat1) * np.cos(lat2) * np.sin(dlon / 2) ** 2
+        return EARTH_RADIUS_KM * 1000 * 2 * np.arcsin(np.sqrt(np.clip(a, 0, 1)))
+
+    prev = df.groupby("activity_id").shift(1)
+    nxt = df.groupby("activity_id").shift(-1)
+    dist_prev = _dist_m(df["lat"], df["lon"], prev["lat"], prev["lon"])
+    dist_next = _dist_m(df["lat"], df["lon"], nxt["lat"], nxt["lon"])
+    dist_prev_next = _dist_m(prev["lat"], prev["lon"], nxt["lat"], nxt["lon"])
+    spike = (dist_prev > 500) & (dist_next > 500) & (dist_prev_next <= 500)
+    df = df[~spike.fillna(False)].reset_index(drop=True)
+    if df.empty:
+        return df, 0, len(matching_ids), len(centroids)
+
     # Visit density per ~220 m cell, computed on the FULL point set so
-    # frequently-ridden roads stand out, then thinned to <=120 points
-    # per activity (raw points are ~1/sec) for rendering. Thinning only
-    # affects line resolution, not the density coloring; fewer points
-    # also keeps pan/zoom responsive.
+    # frequently-ridden roads stand out, then thinned by arc length:
+    # keep a point every `spacing` metres along the track, so curves
+    # keep their shape instead of being cut into long straight chords.
+    # Spacing tightens with zoom (100 m at zoom 8, halving per level).
     cell = 0.002
     df = df.assign(
         _cell_lat=(df["lat"] // cell).astype(int),
@@ -1601,10 +1641,29 @@ def _load_heatmap_points(db_path, db_mtime_ns, db_size, center_lat, center_lon, 
     )
     df["visits"] = df.groupby(["_cell_lat", "_cell_lon"])["lat"].transform("size")
     df = df.drop(columns=["_cell_lat", "_cell_lon"])
-    sizes = df.groupby("activity_id")["lat"].transform("size")
-    step = (sizes + 119) // 120
-    rank = df.groupby("activity_id").cumcount()
-    df = df[rank % step == 0].reset_index(drop=True)
+    zoom = max(5, min(12, int(round(11 - math.log2(radius_miles / 10)))))
+    spacing_m = max(20.0, min(150.0, 100.0 / 2 ** (zoom - 8)))
+    prev_d = df.groupby("activity_id").shift(1)
+    dist_prev_d = _dist_m(df["lat"], df["lon"], prev_d["lat"], prev_d["lon"]).fillna(0)
+    cumdist = df.assign(_d=dist_prev_d).groupby("activity_id")["_d"].cumsum()
+    bucket = (cumdist // spacing_m).astype(int)
+    keep = (bucket != bucket.groupby(df["activity_id"]).shift(1).fillna(-1)) | (
+        df.groupby("activity_id").cumcount() == 0
+    )
+    df = df[keep].reset_index(drop=True)
+
+    # Break the track where consecutive (thinned) points are implausibly
+    # far apart (>500 m) or separated by a long time gap (>120 s, when
+    # elapsed is known). The renderer inserts a gap instead of drawing
+    # a straight line across the void.
+    prev_t = df.groupby("activity_id").shift(1)
+    dist_prev_t = _dist_m(df["lat"], df["lon"], prev_t["lat"], prev_t["lon"])
+    elapsed_delta = df["elapsed"] - prev_t["elapsed"]
+    df["break_before"] = (
+        (df.groupby("activity_id").cumcount() == 0)
+        | (dist_prev_t > 500).fillna(False)
+        | (elapsed_delta > 120).fillna(False)
+    )
     return df, raw_count, len(matching_ids), len(centroids)
 
 
@@ -1620,17 +1679,21 @@ def _heatmap_traces(df):
 
     palette = ["#313695", "#4575b4", "#74add1", "#ffffbf",
                "#fdae61", "#f46d43", "#d73027", "#a50026"]
-    segments = []  # (mean_visits, lat_array, lon_array, visits_array, activity_id)
+    segments = []  # (mean_visits, lat_array, lon_array, visits_array, activity_id, starts_with_break)
     for activity_id, group in df.groupby("activity_id", sort=False):
         lats = group["lat"].to_numpy()
         lons = group["lon"].to_numpy()
         visits = group["visits"].to_numpy()
-        for start in range(0, len(group), 16):
-            segments.append((
-                float(visits[start:start + 16].mean()),
-                lats[start:start + 16], lons[start:start + 16],
-                visits[start:start + 16], activity_id,
-            ))
+        breaks = group["break_before"].to_numpy() if "break_before" in group else np.zeros(len(group), dtype=bool)
+        start = 0
+        for idx in range(1, len(group) + 1):
+            if idx == len(group) or breaks[idx]:
+                segments.append((
+                    float(visits[start:idx].mean()),
+                    lats[start:idx], lons[start:idx],
+                    visits[start:idx], activity_id, bool(breaks[start]),
+                ))
+                start = idx
     if not segments:
         return []
     means = np.array([s[0] for s in segments])
@@ -1645,9 +1708,9 @@ def _heatmap_traces(df):
         for seg, b in zip(segments, bucket_of):
             if b != bucket:
                 continue
-            # Break the line only when the ride changes; consecutive
-            # segments of the same activity stay connected.
-            if lats and seg[4] != last_activity:
+            # Break the line at ride changes and at flagged GPS gaps;
+            # consecutive segments of the same activity stay connected.
+            if lats and (seg[4] != last_activity or seg[5]):
                 lats.append(float("nan")); lons.append(float("nan")); custom.append(["", 0])
             lats.extend(seg[1].tolist()); lons.extend(seg[2].tolist())
             custom.extend([[seg[4], int(v)] for v in seg[3]])

@@ -71,8 +71,8 @@ class FitParseResult:
     max_power: float | None
     # Optional: power meter device info (only set by _fetch_activity_streams)
     power_meter: str | None = None
-    # GPS route points in record order, as (latitude, longitude) degrees.
-    route_points: list[tuple[float, float]] = field(default_factory=list)
+    # GPS route points in record order, as (latitude, longitude, elapsed_sec).
+    route_points: list[tuple[float, float, float | None]] = field(default_factory=list)
 
 
 def _parse_fit_frames(fit_path: "Path", extract_power_meter: bool = False) -> FitParseResult | None:
@@ -175,18 +175,6 @@ def _parse_fit_frames(fit_path: "Path", extract_power_meter: bool = False) -> Fi
             if frame.name != "record":
                 continue
 
-            # GPS position: FIT stores position_lat/long as semicircles
-            # (2**31 semicircles = 180 degrees), not 1e7-scaled degrees.
-            lat_field = _get_field(frame, "position_lat")
-            lon_field = _get_field(frame, "position_long")
-            if (
-                lat_field is not None and lat_field.value is not None
-                and lon_field is not None and lon_field.value is not None
-            ):
-                route_points.append(
-                    (lat_field.value * 180 / 2**31, lon_field.value * 180 / 2**31)
-                )
-
             ts_field = _get_field(frame, "timestamp")
             if ts_field is None or ts_field.value is None:
                 continue
@@ -199,6 +187,18 @@ def _parse_fit_frames(fit_path: "Path", extract_power_meter: bool = False) -> Fi
                 first_ts = float(ts)
 
             elapsed = float(ts) - first_ts
+
+            # GPS position: FIT stores position_lat/long as semicircles
+            # (2**31 semicircles = 180 degrees), not 1e7-scaled degrees.
+            lat_field = _get_field(frame, "position_lat")
+            lon_field = _get_field(frame, "position_long")
+            if (
+                lat_field is not None and lat_field.value is not None
+                and lon_field is not None and lon_field.value is not None
+            ):
+                route_points.append(
+                    (lat_field.value * 180 / 2**31, lon_field.value * 180 / 2**31, elapsed)
+                )
 
             pwr_field = _get_field(frame, "power")
             if pwr_field is not None and pwr_field.value is not None:

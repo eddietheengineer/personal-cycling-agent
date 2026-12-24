@@ -238,6 +238,51 @@ class TestMapPageRouteData:
         assert max(lat) == pytest.approx(38.299)
 
     @patch("geopy.geocoders.Nominatim.geocode")
+    def test_gps_spike_dropped_and_jump_broken(self, mock_geocode, app):
+        """Isolated teleport spikes are dropped; >500 m jumps break the line."""
+        import base64
+        import json
+
+        import numpy as np
+
+        mock_loc = MagicMock()
+        mock_loc.latitude = 38.2527
+        mock_loc.longitude = -85.7585
+        mock_geocode.return_value = mock_loc
+
+        from src.db.store import CyclingDB
+        vault = os.environ["CYCLING_AGENT_VAULT"]
+        db = CyclingDB(str(Path(vault) / "data" / "cycling_agent.sqlite"))
+        # Track: 38.250 -> 38.251 -> SPIKE 38.500 -> 38.252 -> 38.253 -> JUMP 38.300
+        lats = [38.250, 38.251, 38.500, 38.252, 38.253, 38.300]
+        for i, lat in enumerate(lats):
+            db.conn.execute(
+                "INSERT INTO activity_routes (activity_id, latitude, longitude, sequence) VALUES (?, ?, ?, ?)",
+                ("garmin_1", lat, -85.75, i),
+            )
+        db.conn.commit()
+        db.conn.close()
+
+        app2 = AppTest.from_file(VISUALIZE_PATH)
+        _go(app2, "Map")
+        assert not app2.exception
+
+        def _decode(v):
+            if isinstance(v, dict) and "bdata" in v:
+                return np.frombuffer(
+                    base64.b64decode(v["bdata"]), dtype=np.dtype(v["dtype"])
+                ).tolist()
+            return v
+
+        spec = json.loads(app2.get("plotly_chart")[0].proto.spec)
+        traces = [[v for v in _decode(t["lat"]) if v is not None and v == v] for t in spec["data"]]
+        plotted = [v for trace in traces for v in trace]
+        assert 38.500 not in plotted  # spike dropped
+        assert len(plotted) == 5  # 6 inserted - 1 spike
+        # Jump broken: 38.300 must not share a trace with its predecessor.
+        assert not any(38.300 in trace and 38.253 in trace for trace in traces)
+
+    @patch("geopy.geocoders.Nominatim.geocode")
     def test_zoom_buttons_change_figure_zoom(self, mock_geocode, app):
         """+ Zoom in increases the figure's map zoom by one level."""
         import json

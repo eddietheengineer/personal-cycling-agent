@@ -372,9 +372,15 @@ class CyclingDB:
                 latitude REAL NOT NULL,
                 longitude REAL NOT NULL,
                 sequence INTEGER NOT NULL,
+                elapsed_sec REAL,
                 PRIMARY KEY (activity_id, sequence)
             )
         """)
+        # Migration: pre-existing DBs lack elapsed_sec (added for GPS
+        # gap/outlier filtering in the heatmap).
+        _route_cols = {row[1] for row in c.execute("PRAGMA table_info(activity_routes)")}
+        if "elapsed_sec" not in _route_cols:
+            c.execute("ALTER TABLE activity_routes ADD COLUMN elapsed_sec REAL")
         c.execute("CREATE INDEX IF NOT EXISTS idx_routes_activity ON activity_routes(activity_id)")
         c.execute("""
             CREATE TABLE IF NOT EXISTS hr_calibration (
@@ -1392,12 +1398,15 @@ class CyclingDB:
 
     # -- Routes --
 
-    def store_routes(self, activity_id: str, points: list[tuple[float, float]]) -> int:
+    def store_routes(self, activity_id: str, points: list[tuple]) -> int:
         """Bulk-insert route points for an activity.
 
         Args:
             activity_id: the activity identifier.
-            points: list of (latitude, longitude) tuples.
+            points: list of (latitude, longitude) or
+                (latitude, longitude, elapsed_sec) tuples. Elapsed seconds
+                since the activity start enables GPS gap filtering; it may
+                be None for legacy callers.
 
         Returns the number of points inserted. Deletes existing routes first
         to allow updates (e.g. partial GPS data from a previous sync).
@@ -1408,8 +1417,11 @@ class CyclingDB:
                 (activity_id,),
             )
             self.conn.executemany(
-                "INSERT INTO activity_routes (activity_id, latitude, longitude, sequence) VALUES (?, ?, ?, ?)",
-                ((activity_id, lat, lon, seq) for seq, (lat, lon) in enumerate(points)),
+                "INSERT INTO activity_routes (activity_id, latitude, longitude, sequence, elapsed_sec) VALUES (?, ?, ?, ?, ?)",
+                (
+                    (activity_id, p[0], p[1], seq, p[2] if len(p) > 2 else None)
+                    for seq, p in enumerate(points)
+                ),
             )
             self.conn.commit()
         logger.info(f"Stored {len(points)} route points for {activity_id}")
