@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.0.6
+
+- **Heatmap rendered with deck.gl (GPU)**: tracks are now sent once as vector paths and pan/zoom runs natively in WebGL, like Strava's heatmap and Jonathan O'Keeffe's polyline map — no re-render on interaction. Replaces Plotly `Scattermap` traces.
+- Path building extracted to `src/heatmap.py` (pure, unit-tested); the vault disk cache now stores path data.
+
+## 1.0.5
+
+- **GPS filtering**: isolated teleport spikes and impossible coordinates are dropped; tracks break at jumps > 500 m or time gaps > 120 s instead of drawing straight lines across voids. New `elapsed_sec` column on `activity_routes` (migration included) records FIT record timing.
+- **Track fidelity**: thinning is now by arc length (every ~100 m at zoom 8, halving per zoom level) instead of by the clock, so curves keep their shape.
+
+## 1.0.4
+
+- **Zoom buttons**: − Zoom out / Reset zoom / + Zoom in controls above the heatmap. Double-click and scroll-wheel zoom already work on the map itself.
+
+## 1.0.3
+
+- **Disk cache for the heatmap**: the rendered heatmap is persisted in the vault (`map_cache.pkl`) keyed on DB mtime/size, center, and radius, so restarts render in ~1.3 s instead of ~6.7 s cold.
+
+## 1.0.2
+
+- **Persistent map defaults**: last-used city and radius are saved and restored across sessions.
+- **Connected tracks**: heatmap draws connected line segments instead of points, with density computed on the full point set.
+
 ## 1.0.1
 
 - **Route heatmap rewritten**: GPS tracks are now drawn as connected line segments, colored by how often each stretch was ridden (quantile density buckets, blue → red). Frequently-ridden roads show hot.
