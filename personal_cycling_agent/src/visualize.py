@@ -1668,58 +1668,11 @@ def _load_heatmap_points(db_path, db_mtime_ns, db_size, center_lat, center_lon, 
 
 
 @st.cache_data(show_spinner=False)
-def _heatmap_traces(df):
-    """Build (lat, lon, customdata, color, name) line traces from thinned points.
+def _heatmap_paths(df):
+    """Build deck.gl PathLayer data from thinned points (cached)."""
+    from src.heatmap import build_heatmap_paths
 
-    Segments are runs of 16 thinned points within one activity, bucketed by
-    quantile of mean visit density so colors spread across the range.
-    NaN separators keep separate rides from joining into one line.
-    """
-    import numpy as np
-
-    palette = ["#313695", "#4575b4", "#74add1", "#ffffbf",
-               "#fdae61", "#f46d43", "#d73027", "#a50026"]
-    segments = []  # (mean_visits, lat_array, lon_array, visits_array, activity_id, starts_with_break)
-    for activity_id, group in df.groupby("activity_id", sort=False):
-        lats = group["lat"].to_numpy()
-        lons = group["lon"].to_numpy()
-        visits = group["visits"].to_numpy()
-        breaks = group["break_before"].to_numpy() if "break_before" in group else np.zeros(len(group), dtype=bool)
-        start = 0
-        for idx in range(1, len(group) + 1):
-            if idx == len(group) or breaks[idx]:
-                segments.append((
-                    float(visits[start:idx].mean()),
-                    lats[start:idx], lons[start:idx],
-                    visits[start:idx], activity_id, bool(breaks[start]),
-                ))
-                start = idx
-    if not segments:
-        return []
-    means = np.array([s[0] for s in segments])
-    edges = np.unique(np.percentile(means, np.linspace(0, 100, len(palette) + 1)))
-    bucket_of = np.searchsorted(edges, means, side="right") - 1
-    bucket_of = np.clip(bucket_of, 0, len(palette) - 1)
-
-    traces = []
-    for bucket in range(len(palette)):
-        lats, lons, custom = [], [], []
-        last_activity = None
-        for seg, b in zip(segments, bucket_of):
-            if b != bucket:
-                continue
-            # Break the line at ride changes and at flagged GPS gaps;
-            # consecutive segments of the same activity stay connected.
-            if lats and (seg[4] != last_activity or seg[5]):
-                lats.append(float("nan")); lons.append(float("nan")); custom.append(["", 0])
-            lats.extend(seg[1].tolist()); lons.extend(seg[2].tolist())
-            custom.extend([[seg[4], int(v)] for v in seg[3]])
-            last_activity = seg[4]
-        if not lats:
-            continue
-        traces.append((lats, lons, custom, palette[bucket],
-                       f"Density bucket {bucket + 1} of {len(palette)}"))
-    return traces
+    return build_heatmap_paths(df)
 
 
 def _map_cache_path():
@@ -1804,18 +1757,18 @@ def _render_map():
         raw_count = cached["raw_count"]
         n_activities = cached["n_activities"]
         n_total = cached["n_total"]
-        trace_data = cached["trace_data"]
+        path_data = cached["path_data"]
     else:
         df, raw_count, n_activities, n_total = _load_heatmap_points(
             db_path, stat.st_mtime_ns, stat.st_size,
             round(center_lat, 4), round(center_lon, 4), radius_miles,
         )
-        trace_data = _heatmap_traces(df) if not df.empty else []
-        if trace_data:
+        path_data = _heatmap_paths(df) if not df.empty else []
+        if path_data:
             _write_map_cache(cache_key, {
                 "df": df, "raw_count": raw_count,
                 "n_activities": n_activities, "n_total": n_total,
-                "trace_data": trace_data,
+                "path_data": path_data,
             })
     if df.empty:
         if n_total == 0:
@@ -1823,7 +1776,7 @@ def _render_map():
         else:
             st.info(f"No routes found within {radius_miles} mi of {city}.")
         return
-    if not trace_data:
+    if not path_data:
         st.info(f"No routes found within {radius_miles} mi of {city}.")
         return
 
@@ -1834,8 +1787,8 @@ def _render_map():
     col3.metric("Coverage", f"{radius_miles} mi radius")
 
     # Zoom controls: double-click / scroll-wheel zoom works on the map
-    # itself; these buttons adjust the figure zoom for keyboard/touch
-    # users. Changing city or radius resets the offset.
+    # itself; these buttons adjust the initial view zoom for
+    # keyboard/touch users. Changing city or radius resets the offset.
     if st.session_state.get("map_view_key") != (city, radius_miles):
         st.session_state["map_view_key"] = (city, radius_miles)
         st.session_state["map_zoom_offset"] = 0
@@ -1846,27 +1799,31 @@ def _render_map():
         st.session_state["map_zoom_offset"] = 0
     if zc3.button("+ Zoom in", key="map_zoom_in", use_container_width=True):
         st.session_state["map_zoom_offset"] = min(4, st.session_state.get("map_zoom_offset", 0) + 1)
-    traces = [
-        go.Scattermap(
-            lat=lats, lon=lons, mode="lines",
-            line=dict(width=3, color=color),
-            customdata=custom,
-            hovertemplate="Activity %{customdata[0]}<br>Visits: %{customdata[1]}<extra></extra>",
-            name=name,
-        )
-        for lats, lons, custom, color, name in trace_data
-    ]
+
+    # GPU-rendered deck.gl paths: all thinned points are sent once and
+    # pan/zoom runs natively in WebGL, like Strava's heatmap.
+    import pydeck as pdk
 
     zoom = max(3, min(16, max(5, min(12, int(round(11 - math.log2(radius_miles / 10))))) + st.session_state.get("map_zoom_offset", 0)))
-    fig = go.Figure(data=traces)
-    fig.update_layout(
-        title=f"Route Heatmap — {city} ({n_activities} activities)",
-        map=dict(center={"lat": center_lat, "lon": center_lon}, zoom=zoom),
-        margin={"r": 0, "t": 40, "l": 0, "b": 0},
-        height=600,
-        legend=dict(title="Segment density"),
+    deck = pdk.Deck(
+        layers=[
+            pdk.Layer(
+                "PathLayer",
+                data=path_data,
+                get_color="color",
+                get_width=3,
+                width_units="pixels",
+                pickable=True,
+                auto_highlight=True,
+            )
+        ],
+        initial_view_state=pdk.ViewState(
+            latitude=center_lat, longitude=center_lon, zoom=zoom,
+        ),
+        map_style="https://basemaps.cartocdn.com/gl/positron.json",
+        tooltip={"text": "Activity {activity_id}\nVisits: {visits}"},
     )
-    st.plotly_chart(fig, width="stretch")
+    st.pydeck_chart(deck, use_container_width=True, height=600)
 
 
 def _render_profile():
