@@ -237,6 +237,64 @@ def build_system_prompt(
         if ir:
             analysis_sections.append(f"## 3D IR Readiness: {ir.get('readiness_from_fitness',0):.1f}%")
 
+        # ML recovery prediction
+        ml = analysis.get("ml_prediction")
+        if ml:
+            analysis_sections.append(
+                f"## ML Recovery Prediction\n"
+                f"- Predicted readiness: {ml.get('predicted_prs', 0):.1f}/10 "
+                f"(confidence {ml.get('confidence', 0):.0%})\n"
+                f"- Limiting factor: {ml.get('limiting_factor', 'N/A')}\n"
+                f"- Model: {ml.get('status', 'unknown')}, {ml.get('n_samples', 0)} samples"
+            )
+
+        # Prescription engine (3-index scoring + guardrails)
+        pe = analysis.get("prescription_engine")
+        if pe:
+            ra = pe.get("readiness_assessment", {})
+            plans = pe.get("daily_plan") or []
+            plan = plans[0] if plans else {}
+            lines = [
+                "## Prescription Engine (3-index scoring + guardrails)",
+                f"- Composite readiness: {ra.get('composite_score', 'N/A')}",
+                f"- Indices: subjective={ra.get('subjective_index', 'N/A')} "
+                f"autonomic={ra.get('autonomic_index', 'N/A')} "
+                f"fitness={ra.get('fitness_index', 'N/A')}",
+                f"- Engine limiting factor: {ra.get('limiting_factor', 'N/A')}",
+            ]
+            if plan:
+                lines.append(
+                    f"- Engine-suggested session: {plan.get('session_type', 'N/A')} "
+                    f"{plan.get('target_zone', '')} {plan.get('duration_min', 0)}min, "
+                    f"target TSS {plan.get('target_tss', 'N/A')}"
+                )
+            if plan.get("rationale"):
+                lines.append(f"- Engine rationale: {plan['rationale']}")
+            for note in pe.get("safety_notes") or []:
+                lines.append(
+                    f"- Safety [{note.get('severity', 'info')}]: {note.get('message', '')} "
+                    f"(action: {note.get('action', 'none')})"
+                )
+            analysis_sections.append("\n".join(lines))
+
+        # Individual model (personalized readiness weights)
+        im = analysis.get("individual_model")
+        if im and not im.get("error"):
+            m = im.get("model") or {}
+            lines = [
+                "## Individual Model (personalized readiness)",
+                f"- Status: {m.get('status', 'unknown')}, {m.get('n_samples', 0)} samples, "
+                f"RMSE {m.get('rmse', 'N/A')}, R² {m.get('r2', 'N/A')}",
+            ]
+            weights = im.get("weights") or {}
+            if weights:
+                top = sorted(weights.items(), key=lambda kv: abs(kv[1]), reverse=True)[:5]
+                lines.append(
+                    "- Top next-day readiness drivers: "
+                    + ", ".join(f"{k} ({v:.2f})" for k, v in top)
+                )
+            analysis_sections.append("\n".join(lines))
+
         # CP
         cp = analysis.get("cp")
         if cp:

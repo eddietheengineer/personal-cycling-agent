@@ -615,6 +615,12 @@ def run_analyze() -> dict:
         except Exception as e:
             logger.warning(f"Feedback loop failed: {e}")
 
+    # Bake ML prediction + prescription engine into the saved analysis so every
+    # prompt path (the coach chat reads latest_analysis.json) sees them.
+    ml_prediction = _compute_ml_prediction(readiness_dict)
+    prescription_engine_result = _compute_prescription_engine(
+        readiness_dict, training_load_result
+    )
 
     result = {
         "cp": current_cp,
@@ -633,6 +639,8 @@ def run_analyze() -> dict:
         "three_dim_ir": three_dim_model.to_dict(),
         "individual_model": indiv_result,
         "feedback": feedback_result,
+        "ml_prediction": ml_prediction,
+        "prescription_engine": prescription_engine_result,
     }
 
     # Save analytics result for the prompt builder
@@ -646,52 +654,29 @@ def run_analyze() -> dict:
     return result
 
 
-def run_prescribe(analysis: dict | None = None) -> str:
-    """Generate a training prescription via the LLM."""
-    logger.info("Building prompt and generating prescription...")
+def _compute_ml_prediction(readiness: dict) -> dict | None:
+    """Predict today's readiness with the trained recovery model.
 
-    # Load analysis if not provided
-    if analysis is None:
-        result_path = VAULT / "data" / "latest_analysis.json"
-        if not result_path.exists():
-            logger.error("No analysis found; run --analyze first")
-            raise SystemExit(1)
-        with open(result_path, "r") as f:
-            analysis = json.load(f)
-
-    # --- ML Model Prediction ---
+    Features are engineered over the last 30 days of wellness/activity
+    history (z-scores, lags and EWMAs need history); the model predicts on
+    the final row of that window.
+    """
     ml_prediction = None
     try:
         model_path = VAULT / "data" / "recovery_model.json"
         if model_path.exists():
-            from src.analytics.feature_engineering import compute_features
-
             model = IndividualRecoveryModel()
             if model.load(model_path):
-                # Build features from latest wellness data
-                readiness = analysis.get("readiness", {})
-                training_load = analysis.get("training_load", {})
+                end_str = readiness.get("date") or datetime.now().strftime("%Y-%m-%d")
+                end_dt = datetime.strptime(end_str, "%Y-%m-%d")
+                start_str = (end_dt - timedelta(days=30)).strftime("%Y-%m-%d")
+                with CyclingDB(DB_PATH) as db:
+                    wellness = [dict(r) for r in db.get_wellness(oldest=start_str, newest=end_str)]
+                    metrics = db.get_activity_metrics_by_date(oldest=start_str, newest=end_str)
 
-                wellness_for_ml = [{
-                    "date": readiness.get("date", ""),
-                    "rmssd": readiness.get("rmssd"),
-                    "resting_hr": readiness.get("resting_hr"),
-                    "stress": readiness.get("stress"),
-                    "sleep_score": readiness.get("sleep_score"),
-                    "sleep_hours": readiness.get("sleep_hours"),
-                    "body_battery_end": readiness.get("body_battery_end"),
-                }]
-                activity_for_ml = [{
-                    "start_date": readiness.get("date", ""),
-                    "tss": readiness.get("recent_tss", 0),
-                    "np": 0, "ifr": 0,
-                    "w_prime_min_balance": 50,
-                    "decoupling_drift": 0,
-                }]
-
-                features_df = compute_features(wellness_for_ml, activity_for_ml)
+                features_df = compute_features(wellness, metrics)
                 if not features_df.empty:
-                    pred = model.predict(features_df)
+                    pred = model.predict(features_df.tail(1))
                     ml_prediction = {
                         "predicted_prs": pred.predicted_prs,
                         "confidence": pred.confidence,
@@ -704,13 +689,13 @@ def run_prescribe(analysis: dict | None = None) -> str:
                                f"limiting={pred.limiting_factor})")
     except Exception as e:
         logger.warning(f"ML prediction failed: {e}")
+    return ml_prediction
 
-    # --- Prescription Engine (3-index scoring + guardrails) ---
+
+def _compute_prescription_engine(readiness: dict, training_load: dict) -> dict | None:
+    """Run the 3-index prescription engine with guardrails for today."""
     prescription_engine_result = None
     try:
-        readiness = analysis.get("readiness", {})
-        training_load = analysis.get("training_load", {})
-
         inp = PrescriptionInput(
             rmssd=readiness.get("rmssd"),
             rmssd_baseline=readiness.get("rmssd_mean"),
@@ -733,10 +718,31 @@ def run_prescribe(analysis: dict | None = None) -> str:
         logger.info(f"Prescription engine: score={output.readiness_assessment.get('composite_score', 'N/A')}")
     except Exception as e:
         logger.warning(f"Prescription engine failed: {e}")
+    return prescription_engine_result
 
-    # Enrich analysis with ML and engine results
-    analysis["ml_prediction"] = ml_prediction
-    analysis["prescription_engine"] = prescription_engine_result
+
+def run_prescribe(analysis: dict | None = None) -> str:
+    """Generate a training prescription via the LLM."""
+    logger.info("Building prompt and generating prescription...")
+
+    # Load analysis if not provided
+    if analysis is None:
+        result_path = VAULT / "data" / "latest_analysis.json"
+        if not result_path.exists():
+            logger.error("No analysis found; run --analyze first")
+            raise SystemExit(1)
+        with open(result_path, "r") as f:
+            analysis = json.load(f)
+
+    # Enrich analysis with ML and engine results. run_analyze bakes both into
+    # latest_analysis.json; this guard covers stripped/stale analysis dicts
+    # (the background-sync worker passes only ftp/readiness/training_load).
+    if "ml_prediction" not in analysis:
+        analysis["ml_prediction"] = _compute_ml_prediction(analysis.get("readiness") or {})
+    if "prescription_engine" not in analysis:
+        analysis["prescription_engine"] = _compute_prescription_engine(
+            analysis.get("readiness") or {}, analysis.get("training_load") or {}
+        )
 
     # Build the prompt with full analysis context
     prompt = build_system_prompt(

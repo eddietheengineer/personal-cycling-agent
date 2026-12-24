@@ -79,6 +79,9 @@ class IndividualizedModel:
 
     def __init__(self, feature_names: list[str] | None = None):
         self.feature_names = feature_names or list(self.POPULATION_PRIORS.keys())
+        # Exact ordered training columns (set by train(), persisted by save());
+        # get_feature_importance() maps coef_ against these.
+        self.train_feature_names: list[str] | None = None
         self.scaler = StandardScaler()
         self.model = SGDRegressor(
             loss="squared_error",
@@ -109,6 +112,7 @@ class IndividualizedModel:
         mask = y.notna()
         X = X[mask]
         y = y[mask]
+        self.train_feature_names = list(X.columns)
 
         if len(X) < 7:
             return {"error": "Insufficient data (need ≥7 samples)"}
@@ -274,7 +278,7 @@ class IndividualizedModel:
             return dict(self.POPULATION_PRIORS)
 
         importance = {}
-        for i, name in enumerate(self.feature_names):
+        for i, name in enumerate(self.train_feature_names or self.feature_names):
             if i < len(self.model.coef_):
                 importance[name] = abs(float(self.model.coef_[i]))
         return importance
@@ -286,6 +290,7 @@ class IndividualizedModel:
 
         data = {
             "feature_names": self.feature_names,
+            "train_feature_names": self.train_feature_names or [],
             "metrics": {
                 "n_samples": self.metrics.n_samples,
                 "rmse_history": self.metrics.rmse_history,
@@ -311,6 +316,7 @@ class IndividualizedModel:
 
         data = json.loads(path.read_text())
         self.feature_names = data["feature_names"]
+        self.train_feature_names = data.get("train_feature_names") or None
         self.metrics = IndividualMetrics(**data["metrics"])
 
         coef_data = data.get("model_coef", [])

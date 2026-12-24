@@ -73,6 +73,11 @@ class IndividualRecoveryModel:
             feature_names = get_feature_names()
 
         self.feature_names = feature_names
+        # Exact ordered columns the scaler/model were fitted on (set by train(),
+        # persisted by save()). predict() reindexes to these: the engineered
+        # frame's column set varies with history length (correlation pruning),
+        # so a plain columns.intersection() can mismatch the fitted scaler.
+        self.train_feature_names: list[str] | None = None
         self.scaler = StandardScaler()
         self.model = SGDRegressor(
             penalty="l1",
@@ -101,7 +106,10 @@ class IndividualRecoveryModel:
         mask = y.notna()
         X = X[mask]
         y = y[mask]
+        self.train_feature_names = list(X.columns)
 
+        if X.empty:
+            return {"error": "No known features in input"}
         if len(X) < 7:
             return {"error": "Insufficient data (need ≥7 samples)"}
 
@@ -148,7 +156,7 @@ class IndividualRecoveryModel:
         if features.empty:
             return {"error": "No features"}
 
-        X = features.loc[:, features.columns.intersection(self.feature_names)]
+        X = features.reindex(columns=self.train_feature_names or [])
         if X.empty or X.isna().any().any():
             return {"error": "Missing features"}
 
@@ -177,7 +185,7 @@ class IndividualRecoveryModel:
 
     def predict(self, features: pd.DataFrame) -> PredictionResult:
         """Predict next-day PRS from current features."""
-        X = features.loc[:, features.columns.intersection(self.feature_names)]
+        X = features.reindex(columns=self.train_feature_names or [])
 
         if X.empty:
             return PredictionResult(
@@ -241,7 +249,7 @@ class IndividualRecoveryModel:
     ) -> dict[str, float]:
         """Evaluate model on test data."""
         common_idx = features.index.intersection(targets.index)
-        X = features.loc[common_idx, features.columns.intersection(self.feature_names)]
+        X = features.loc[common_idx].reindex(columns=self.train_feature_names or [])
         y = targets.loc[common_idx]
 
         mask = X.notna().all(axis=1) & y.notna()
@@ -328,7 +336,7 @@ class IndividualRecoveryModel:
             return {name: 0.0 for name in self.feature_names}
         importance = {}
         coef = self.model.coef_
-        for i, name in enumerate(self.feature_names):
+        for i, name in enumerate(self.train_feature_names or self.feature_names):
             if i < len(coef):
                 importance[name] = abs(float(coef[i]))
         return importance
@@ -340,6 +348,7 @@ class IndividualRecoveryModel:
 
         data = {
             "feature_names": self.feature_names,
+            "train_feature_names": self.train_feature_names or [],
             "metrics": {
                 "n_samples": self.metrics.n_samples,
                 "rmse_history": self.metrics.rmse_history,
@@ -364,6 +373,7 @@ class IndividualRecoveryModel:
 
         data = json.loads(path.read_text())
         self.feature_names = data["feature_names"]
+        self.train_feature_names = data.get("train_feature_names") or None
         self.metrics = ModelMetrics(**data["metrics"])
         coef_data = data.get("model_coef", [])
         if coef_data:
