@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.12
+
+- **Power meter filter fixed**: toggles were inverted (on excluded, off included) and the saved exclusion file was never loaded, so every render re-excluded all meters. Toggles now read "Include …", load from the saved file, and persist immediately. Added a real **Rebuild Analysis** button next to the filter (previously referenced but nonexistent).
+
 ## 1.0.11
 
 - Removed the activity month-coverage warning from Settings; sparse early history is expected and was only noise.

@@ -2431,20 +2431,39 @@ def _render_garmin_setup():
             ).fetchone()[0]
             pm_counts[pm] = cnt
 
-        # Load excluded list from session state
+        # Load excluded list from the saved file on first render of the
+        # session; never reset it to [] here or the write below would
+        # clobber the saved exclusions on every rerun.
         if "excluded_power_meters" not in st.session_state:
-            st.session_state.excluded_power_meters = []
+            import json as _json
+            try:
+                saved = _json.loads(
+                    (config.vault_path() / "excluded_power_meters.json").read_text()
+                )
+                st.session_state.excluded_power_meters = (
+                    list(saved) if isinstance(saved, list) else []
+                )
+            except (OSError, ValueError):
+                st.session_state.excluded_power_meters = []
 
         st.write("**Detected power meters:**")
+        st.caption("Toggle off a meter to exclude its activities from analysis.")
         for pm in power_meters:
             excluded = pm in st.session_state.excluded_power_meters
-            label = f"{pm} ({pm_counts[pm]} activities)"
+            label = f"Include {pm} ({pm_counts[pm]} activities)"
             if st.toggle(label, value=not excluded, key=f"pm_toggle_{pm}"):
-                if pm not in st.session_state.excluded_power_meters:
-                    st.session_state.excluded_power_meters.append(pm)
-            else:
+                # On = include
                 if pm in st.session_state.excluded_power_meters:
                     st.session_state.excluded_power_meters.remove(pm)
+            else:
+                # Off = exclude
+                if pm not in st.session_state.excluded_power_meters:
+                    st.session_state.excluded_power_meters.append(pm)
+
+        # Persist immediately so the choice survives browser restarts.
+        import json as _json
+        with open(config.vault_path() / "excluded_power_meters.json", "w") as f:
+            _json.dump(st.session_state.excluded_power_meters, f)
 
         excluded_count = sum(
             db_pm.conn.execute(
@@ -2452,7 +2471,32 @@ def _render_garmin_setup():
             ).fetchone()[0]
             for pm in st.session_state.excluded_power_meters
         )
-        st.info(f"Excluding {excluded_count} activities from {len(st.session_state.excluded_power_meters)} power meter(s). Run 'Rebuild Analysis' to apply.")
+        st.info(f"Excluding {excluded_count} activities from {len(st.session_state.excluded_power_meters)} power meter(s). Changes are saved — run 'Rebuild Analysis' to apply.")
+
+        if st.button(
+            "🔄 Rebuild Analysis",
+            disabled=bool(st.session_state.get("syncing")) or bool(st.session_state.get("rearsing")),
+            help="Re-run analytics (TSS/CP) over all stored activities using the current power-meter exclusions. No network calls.",
+            key="rebuild_analysis",
+        ):
+            if not st.session_state.get("rearsing") and not st.session_state.get("syncing"):
+                from src.tasks.worker import background_task
+                from src.main import run_analyze
+
+                def _rebuild_work(cb):
+                    cb(0, "Running analytics...")
+                    run_analyze()
+                    cb(100, "Done.")
+                    return {}
+
+                background_task(_rebuild_work, result_key="rebuild_analysis")
+                st.session_state.rearsing = True
+                st.session_state.sync_result = None
+                st.session_state.sync_error = None
+                st.session_state.sync_origin = "settings"
+                st.session_state.sync_log = []
+                st.session_state.sync_progress = 0
+                st.rerun()
     else:
         st.info("No power meter data found. Click 'Extract Power Meter Info' to scan FIT files.")
         if st.button("Extract Power Meter Info", type="primary", use_container_width=True, key="extract_pm"):
@@ -2461,13 +2505,6 @@ def _render_garmin_setup():
             st.success(f"Extracted power meter info for {count} activities.")
             st.rerun()
     db_pm.close()
-
-    # Save excluded list to config file for main.py to read
-    if "excluded_power_meters" in st.session_state:
-        config_path = config.vault_path() / "excluded_power_meters.json"
-        import json
-        with open(config_path, "w") as f:
-            json.dump(st.session_state.excluded_power_meters, f)
 
 # ---------------------------------------------------------------------------
 # Sync results display
