@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.11
+
+- Removed the activity month-coverage warning from Settings; sparse early history is expected and was only noise.
+
 ## 1.0.10
 
 - **Missing ride months fixed**: activity discovery no longer stops at the first activity at/below the sync cursor (same-day and unsorted rides were dropped), an interrupted sync's resume offset is no longer overwritten by the cursor update, and unbounded re-syncs skip already-parsed FITs. Settings now shows activity month coverage and flags months with no rides.
