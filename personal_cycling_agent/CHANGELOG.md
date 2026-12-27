@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.10
+
+- **Missing ride months fixed**: activity discovery no longer stops at the first activity at/below the sync cursor (same-day and unsorted rides were dropped), an interrupted sync's resume offset is no longer overwritten by the cursor update, and unbounded re-syncs skip already-parsed FITs. Settings now shows activity month coverage and flags months with no rides.
+
 ## 1.0.9
 
 - **Missing-days check fixed**: gap list is now limited to the last 90 days (was dumping 2,019 sparse-history days since 2016), and backfill fetches in 30-day windows instead of one multi-year request that returned 0 records. Days with a daily summary but no steps/weight are now fetched too, and a 0-record sync explains why.

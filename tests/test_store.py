@@ -113,6 +113,25 @@ class TestStoreWellness:
         assert row["max_hr"] == 160
 
 
+# -- activity_month_counts --
+
+
+class TestActivityMonthCounts:
+    def test_empty_db(self, db):
+        instance, _ = db
+        assert instance.activity_month_counts() == []
+
+    def test_zero_months_included(self, db):
+        instance, _ = db
+        instance.store_activities([
+            {"id": "garmin_1", "start_date_local": "2025-01-15T10:00:00"},
+            {"id": "garmin_2", "start_date_local": "2025-04-02T10:00:00"},
+        ])
+        assert instance.activity_month_counts() == [
+            ("2025-01", 1), ("2025-02", 0), ("2025-03", 0), ("2025-04", 1),
+        ]
+
+
 # -- find_wellness_gaps --
 
 

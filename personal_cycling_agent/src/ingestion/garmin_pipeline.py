@@ -645,6 +645,7 @@ def _sync_activities_batch(
             pct = int(batch_index / max(total_batches, 1) * 50)
             progress_callback(pct, f"Fetching activities... ({len(new_activities)} found so far)")
 
+        batch_all_old = True
         for activity in batch_activities:
             # Extract activity date from startTimeLocal
             start_time_local = activity.get("startTimeLocal", "")
@@ -655,19 +656,21 @@ def _sync_activities_batch(
                 except (ValueError, TypeError):
                     pass
 
-            # Incremental mode: skip activities at or before last_synced_date
+            # Incremental mode: skip activities at or before last_synced_date,
+            # but do NOT stop at the first old one — the list is not
+            # guaranteed strictly sorted, and same-day rides after the
+            # cursor date would be missed. Stop only when the whole
+            # batch is at or before the cutoff.
             if not unbounded and last_synced_date is not None and activity_date is not None:
                 if activity_date <= last_synced_date:
-                    logger.info(
-                        f"Activity {activity_date} <= last synced {last_synced_date}, "
-                        "stopping discovery"
-                    )
-                    date_cutoff_reached = True
-                    break
-
+                    continue
+                batch_all_old = False
+            else:
+                batch_all_old = False
             new_activities.append(activity)
 
-        if date_cutoff_reached:
+        if batch_all_old and not unbounded and last_synced_date is not None:
+            date_cutoff_reached = True
             break
 
         if not batch_activities or len(batch_activities) < batch_size:
@@ -722,6 +725,18 @@ def _sync_activities_batch(
         )
 
         try:
+            # Unbounded re-syncs: skip FITs already parsed (raw_fit_sessions
+            # row exists) instead of re-downloading/re-parsing everything.
+            try:
+                already_parsed = db._exec(
+                    "SELECT 1 FROM raw_fit_sessions WHERE garmin_id = ?",
+                    (activity_id,),
+                ).fetchone() is not None
+            except Exception:
+                already_parsed = False
+            if already_parsed:
+                total_processed += 1
+                continue
             _rate_limiter.wait()
             time.sleep(GARMIN_FIT_DOWNLOAD_INTERVAL)  # spread load between downloads
             stored = _fetch_activity_streams(client, activity_id, db)

@@ -2128,6 +2128,7 @@ def _render_garmin_setup():
         "SELECT COUNT(DISTINCT activity_id) FROM activity_routes"
     ).fetchone()[0]
     wellness_gaps = db_sync.find_wellness_gaps()
+    month_counts = db_sync.activity_month_counts()
     db_sync.close()
 
     col_w1, col_w2, col_w3 = st.columns(3)
@@ -2183,6 +2184,25 @@ def _render_garmin_setup():
             st.session_state.sync_log = []
             st.session_state.sync_progress = 0
             st.rerun()
+
+    # ── Activity month coverage ──────────────────────────────────────
+    empty_months = [m for m, n in month_counts if n == 0]
+    if month_counts:
+        st.caption(
+            f"Activities: {month_counts[0][0]} … {month_counts[-1][0]} "
+            f"({len(month_counts)} months, {sum(n for _, n in month_counts)} activities)"
+        )
+        if empty_months:
+            st.warning(
+                f"⚠️ No activities in {len(empty_months)} month(s) between "
+                f"first and last activity: {', '.join(empty_months)}. "
+                "Use Sync All Historical Data below to re-scan Garmin — "
+                "already-parsed FITs are skipped, only missing ones download."
+            )
+        else:
+            st.success("✅ Every month between first and last activity has rides.")
+    else:
+        st.caption("No activities synced yet.")
 
     # ── Historical sync ──────────────────────────────────────────────
     col1, col2, col3 = st.columns([2, 1, 1])

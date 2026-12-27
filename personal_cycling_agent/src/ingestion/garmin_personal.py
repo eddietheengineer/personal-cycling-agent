@@ -701,7 +701,10 @@ def sync_activities(
     )
 
     try:
-        if total_processed > 0:
+        # Do not clobber a saved resume offset from an interrupted batch:
+        # advancing the cursor to MAX(start_date) would skip the
+        # not-yet-processed activities the resume offset points at.
+        if total_processed > 0 and db.get_resume_offset("garmin_activities") == 0:
             newest = db._exec("SELECT MAX(start_date) FROM activities").fetchone()[0]
             sync_date = newest[:10] if newest else today.isoformat()
             db.set_last_synced("garmin_activities", sync_date, resume_offset=0)

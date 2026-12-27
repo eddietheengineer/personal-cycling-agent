@@ -710,6 +710,35 @@ class CyclingDB:
         rows = self._exec(query, params).fetchall()
         return {row["date"] for row in rows}
 
+    def activity_month_counts(self) -> list[tuple[str, int]]:
+        """(YYYY-MM, count) for every month between first and last
+        activity, including zero-activity months. [] when no activities."""
+        from datetime import date
+
+        row = self._exec(
+            "SELECT MIN(substr(start_date,1,7)) AS first_m, "
+            "MAX(substr(start_date,1,7)) AS last_m FROM activities"
+        ).fetchone()
+        if not row or not row["first_m"] or not row["last_m"]:
+            return []
+        try:
+            start = date.fromisoformat(row["first_m"] + "-01")
+            end = date.fromisoformat(row["last_m"] + "-01")
+        except ValueError:
+            return []
+        counts = {
+            r[0]: r[1]
+            for r in self._exec(
+                "SELECT substr(start_date,1,7), COUNT(*) FROM activities "
+                "GROUP BY substr(start_date,1,7)"
+            ).fetchall()
+        }
+        out, d = [], start
+        while d <= end:
+            out.append((d.strftime("%Y-%m"), counts.get(d.strftime("%Y-%m"), 0)))
+            d = date(d.year + (d.month == 12), 1 if d.month == 12 else d.month + 1, 1)
+        return out
+
     def find_wellness_gaps(self, window_days: int = 90) -> list[str]:
         """Calendar days with no wellness row that the sync cursor passed.
 
@@ -868,7 +897,9 @@ class CyclingDB:
             (
                 garmin_id,
                 data.get("startTimeLocal", ""),
-                data.get("activityTypeKey"),
+                data.get("activityTypeKey")
+                or (data.get("activityType", {}).get("typeKey")
+                    if isinstance(data.get("activityType"), dict) else None),
                 data.get("duration"),
                 data.get("distance"),
                 data.get("avgPower"),
