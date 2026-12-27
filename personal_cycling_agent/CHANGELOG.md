@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.8
+
+- **Missing wellness days check**: Settings now lists calendar days passed by the sync cursor with no wellness row, and a one-click backfill re-fetches just that range without wiping existing data or moving the cursor backwards.
+
 ## 1.0.7
 
 - **Heatmap rendering fixed**: deck.gl required WebGL2, which many browsers/embedded environments lack, leaving a blank map. The heatmap now uses Leaflet with a canvas renderer (no WebGL), drawing all thinned points as one GeoJSON layer — pan/zoom stays fast at full resolution, with built-in +/- controls and double-click zoom.

@@ -103,6 +103,7 @@ class BackgroundSync:
         unbounded: bool = False,
         run_analyze_after: bool = False,
         run_prescribe_after: bool = False,
+        date_range: tuple[str, str] | None = None,
     ) -> None:
         """Start a background sync task.
 
@@ -124,12 +125,12 @@ class BackgroundSync:
 
             self._thread = threading.Thread(
                 target=self._run_sync,
-                args=(days, db_path, unbounded, run_analyze_after, run_prescribe_after),
+                args=(days, db_path, unbounded, run_analyze_after, run_prescribe_after, date_range),
                 daemon=True,
                 name="bg-sync",
             )
             self._thread.start()
-    def _run_sync(self, days: int, db_path: str | None, unbounded: bool = False, run_analyze_after: bool = False, run_prescribe_after: bool = False) -> None:
+    def _run_sync(self, days: int, db_path: str | None, unbounded: bool = False, run_analyze_after: bool = False, run_prescribe_after: bool = False, date_range: tuple[str, str] | None = None) -> None:
         """Worker thread that runs the actual sync."""
         from src.ingestion.garmin_personal import sync_garmin, sync_activities
 
@@ -146,6 +147,7 @@ class BackgroundSync:
                 days=days,
                 db_path=db_path,
                 unbounded=unbounded,
+                date_range=date_range,
                 progress_callback=lambda p, s: self._result.update(progress=p, stage=s),
             )
             self._result.update(progress=40, stage="Wellness sync complete")
@@ -154,18 +156,24 @@ class BackgroundSync:
                 return
 
             # Phase 2: Activity streams
-            self._result.update(progress=50, stage="Fetching activity streams...")
-            self._notify(50, "Fetching activity streams...")
-            if self._cancelled:
-                return
-            activity_counts = sync_activities(
-                days=days,
-                db_path=db_path,
-                unbounded=unbounded,
-                progress_callback=lambda p, s: self._result.update(progress=p, stage=s),
-            )
-            self._result.update(progress=90, stage="Activity sync complete")
-            self._notify(90, "Activity sync complete")
+            if date_range is not None:
+                # Wellness-only gap backfill: activities are not expected
+                # daily, so there is nothing to backfill by date.
+                self._result.update(progress=90, stage="Activity sync complete")
+                activity_counts = {"activities_processed": 0, "stream_records": 0}
+            else:
+                self._result.update(progress=50, stage="Fetching activity streams...")
+                self._notify(50, "Fetching activity streams...")
+                if self._cancelled:
+                    return
+                activity_counts = sync_activities(
+                    days=days,
+                    db_path=db_path,
+                    unbounded=unbounded,
+                    progress_callback=lambda p, s: self._result.update(progress=p, stage=s),
+                )
+                self._result.update(progress=90, stage="Activity sync complete")
+                self._notify(90, "Activity sync complete")
 
             result = {
                 "wellness": wellness_counts,
@@ -337,6 +345,7 @@ def background_sync(
     unbounded: bool = False,
     run_analyze_after: bool = False,
     run_prescribe_after: bool = False,
+    date_range: tuple[str, str] | None = None,
 ) -> BackgroundSync:
     """Start or get the default background sync instance.
 
@@ -361,6 +370,7 @@ def background_sync(
             unbounded=unbounded,
             run_analyze_after=run_analyze_after,
             run_prescribe_after=run_prescribe_after,
+            date_range=date_range,
         )
 
     return _default_sync

@@ -471,8 +471,11 @@ def sync_garmin(
     unbounded: bool = False,
     progress_callback: Callable[[int, str], None] | None = None,
     force_resync: bool = False,
+    date_range: tuple[str, str] | None = None,
 ) -> dict[str, int]:
-    """Sync wellness data from the Garmin Connect Personal API."""
+    """Sync wellness data. If date_range=(start, end) ISO dates, fetch
+    only that inclusive range (gap backfill), ignoring the cursor;
+    the     cursor is never moved backwards by a range sync."""
     if db_path is None:
         db_path = str(_config_mod.db_path("cycling_agent.sqlite"))
     if not get_personal_api_key():
@@ -494,7 +497,18 @@ def sync_garmin(
     last_synced = db.get_last_synced("garmin_wellness")
     today = datetime.now().date()
 
-    sync_dates = _compute_sync_dates(last_synced, today, days, unbounded)
+    if date_range is not None:
+        try:
+            _start, _end = date.fromisoformat(date_range[0]), date.fromisoformat(date_range[1])
+        except (ValueError, TypeError):
+            db.close()
+            return {"wellness_records": 0, "with_hrv": 0}
+        sync_dates, d = [], _start
+        while d <= _end:
+            sync_dates.append(d)
+            d += timedelta(days=1)
+    else:
+        sync_dates = _compute_sync_dates(last_synced, today, days, unbounded)
     if not sync_dates:
         db.close()
         return {"wellness_records": 0, "with_hrv": 0}
@@ -581,7 +595,8 @@ def sync_garmin(
                     day["intensity_minutes"], day["body_battery"], day["floors"],
                     day["sleep_score"], day["calories"]]):
             logger.info(f"[personal] No wellness data for {target}")
-            db.set_last_synced("garmin_wellness", target)
+            if date_range is None or not last_synced or target > last_synced:
+                db.set_last_synced("garmin_wellness", target)
             if progress_callback is not None:
                 pct = 10 + int(i / max(len(fetch_dates), 1) * 80)
                 progress_callback(min(pct, 95), f"Wellness: {target} ({i+1}/{len(fetch_dates)})")
@@ -602,7 +617,8 @@ def sync_garmin(
 
         record = {"date": target, "weight": weight, "steps": steps, **day}
         stored = db.store_wellness([record])
-        db.set_last_synced("garmin_wellness", target)
+        if date_range is None or not last_synced or target > last_synced:
+            db.set_last_synced("garmin_wellness", target)
         total_stored += stored
         total_with_hrv += 1 if day["rmssd"] is not None else 0
         logger.info(f"[personal] Synced {target}: {stored} record(s)")

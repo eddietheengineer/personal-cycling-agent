@@ -710,6 +710,40 @@ class CyclingDB:
         rows = self._exec(query, params).fetchall()
         return {row["date"] for row in rows}
 
+    def find_wellness_gaps(self) -> list[str]:
+        """Calendar days with no wellness row that the sync cursor passed.
+
+        Range is first wellness date through ``garmin_wellness``
+        last_synced (interior holes plus trailing days the cursor
+        leapfrogged). Days after the cursor are not gaps yet — they
+        have simply not been synced. Returns [] when no wellness
+        rows exist.
+        """
+        from datetime import date, timedelta
+
+        row = self._exec("SELECT MIN(date) AS first_date FROM wellness").fetchone()
+        first = row["first_date"] if row else None
+        if not first:
+            return []
+        try:
+            start = date.fromisoformat(first)
+        except ValueError:
+            return []
+        end = start
+        last_synced = self.get_last_synced("garmin_wellness")
+        if last_synced:
+            try:
+                end = max(end, date.fromisoformat(last_synced[:10]))
+            except ValueError:
+                pass
+        present = self.get_wellness_dates(oldest=first, newest=end.isoformat())
+        gaps, d = [], start
+        while d <= end:
+            if d.isoformat() not in present:
+                gaps.append(d.isoformat())
+            d += timedelta(days=1)
+        return gaps
+
     # -- Activities --
 
     def store_activities(self, records: list[dict[str, Any]]) -> int:

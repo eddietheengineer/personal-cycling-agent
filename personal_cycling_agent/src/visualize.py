@@ -2127,6 +2127,7 @@ def _render_garmin_setup():
     routes_count = db_sync.conn.execute(
         "SELECT COUNT(DISTINCT activity_id) FROM activity_routes"
     ).fetchone()[0]
+    wellness_gaps = db_sync.find_wellness_gaps()
     db_sync.close()
 
     col_w1, col_w2, col_w3 = st.columns(3)
@@ -2141,6 +2142,42 @@ def _render_garmin_setup():
         f"Last wellness sync: {last_wellness or 'never'} · "
         f"Last activity sync: {last_activities or 'never'}"
     )
+
+    # ── Missing wellness days ────────────────────────────────────────
+    # Gaps = calendar days up to the wellness cursor with no row. Days
+    # after the cursor are merely unsynced, not missing. Activities
+    # are not expected daily, so no activity gap list is shown.
+    if not wellness_gaps:
+        st.success("✅ No missing wellness days up to the last sync.")
+    else:
+        st.warning(
+            f"⚠️ {len(wellness_gaps)} missing wellness day(s) up to "
+            f"{last_wellness or 'last sync'}: {', '.join(wellness_gaps)}"
+        )
+        st.caption(
+            "These days were passed by the sync cursor but have no row. "
+            "They may have no Garmin data (watch not worn) — backfill "
+            "re-fetches the range and only stores days with data."
+        )
+        if st.button(
+            f"🔄 Backfill {len(wellness_gaps)} missing day(s)",
+            disabled=not is_connected or bool(st.session_state.get("syncing")),
+            key="backfill_wellness_gaps",
+        ):
+            from src.tasks.worker import background_sync
+            background_sync(
+                days=1,
+                unbounded=False,
+                date_range=(wellness_gaps[0], wellness_gaps[-1]),
+            )
+            st.session_state.syncing = True
+            st.session_state.sync_origin = "settings"
+            st.session_state.sync_mode = "all"
+            st.session_state.sync_result = None
+            st.session_state.sync_error = None
+            st.session_state.sync_log = []
+            st.session_state.sync_progress = 0
+            st.rerun()
 
     # ── Historical sync ──────────────────────────────────────────────
     col1, col2, col3 = st.columns([2, 1, 1])

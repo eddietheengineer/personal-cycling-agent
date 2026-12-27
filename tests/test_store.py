@@ -113,6 +113,29 @@ class TestStoreWellness:
         assert row["max_hr"] == 160
 
 
+# -- find_wellness_gaps --
+
+
+class TestFindWellnessGaps:
+    def test_no_rows_returns_empty(self, db):
+        instance, _ = db
+        assert instance.find_wellness_gaps() == []
+
+    def test_interior_and_cursor_passed_days(self, db):
+        instance, _ = db
+        instance.store_wellness(
+            [{"date": "2025-01-14", "weight": 72.0}, {"date": "2025-01-16", "weight": 73.0}]
+        )
+        instance.set_last_synced("garmin_wellness", "2025-01-18")
+        assert instance.find_wellness_gaps() == ["2025-01-15", "2025-01-17", "2025-01-18"]
+
+    def test_days_after_cursor_are_not_gaps(self, db):
+        instance, _ = db
+        instance.store_wellness([{"date": "2025-01-14", "weight": 72.0}])
+        instance.set_last_synced("garmin_wellness", "2025-01-14")
+        assert instance.find_wellness_gaps() == []
+
+
 # -- get_wellness_dates --
 
 
