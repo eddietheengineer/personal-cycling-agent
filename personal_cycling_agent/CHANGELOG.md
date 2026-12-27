@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.13
+
+- **Power meter filter rewritten**: replaced the inverted Include toggles and parallel session-state list with "Exclude \<meter\>" checkboxes whose values are the source of truth; the saved file is written from the widgets on every render and a "Saved: …" caption confirms what persisted. Added AppTest regression tests for save/load in both directions.
+
 ## 1.0.12
 
 - **Power meter filter fixed**: toggles were inverted (on excluded, off included) and the saved exclusion file was never loaded, so every render re-excluded all meters. Toggles now read "Include …", load from the saved file, and persist immediately. Added a real **Rebuild Analysis** button next to the filter (previously referenced but nonexistent).

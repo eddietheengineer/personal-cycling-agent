@@ -2431,47 +2431,45 @@ def _render_garmin_setup():
             ).fetchone()[0]
             pm_counts[pm] = cnt
 
-        # Load excluded list from the saved file on first render of the
-        # session; never reset it to [] here or the write below would
-        # clobber the saved exclusions on every rerun.
-        if "excluded_power_meters" not in st.session_state:
-            import json as _json
-            try:
-                saved = _json.loads(
-                    (config.vault_path() / "excluded_power_meters.json").read_text()
-                )
-                st.session_state.excluded_power_meters = (
-                    list(saved) if isinstance(saved, list) else []
-                )
-            except (OSError, ValueError):
-                st.session_state.excluded_power_meters = []
+        # Initial checkbox state comes from the saved file; on reruns
+        # Streamlit returns each checkbox's stored value, so derive the
+        # exclusion set directly from the widgets (no parallel
+        # session-state list to drift out of sync with them).
+        import json as _json
+        try:
+            saved_excluded = _json.loads(
+                (config.vault_path() / "excluded_power_meters.json").read_text()
+            )
+            if not isinstance(saved_excluded, list):
+                saved_excluded = []
+        except (OSError, ValueError):
+            saved_excluded = []
 
         st.write("**Detected power meters:**")
-        st.caption("Toggle off a meter to exclude its activities from analysis.")
+        st.caption("Check a meter to exclude its activities from analysis.")
+        excluded_now = []
         for pm in power_meters:
-            excluded = pm in st.session_state.excluded_power_meters
-            label = f"Include {pm} ({pm_counts[pm]} activities)"
-            if st.toggle(label, value=not excluded, key=f"pm_toggle_{pm}"):
-                # On = include
-                if pm in st.session_state.excluded_power_meters:
-                    st.session_state.excluded_power_meters.remove(pm)
-            else:
-                # Off = exclude
-                if pm not in st.session_state.excluded_power_meters:
-                    st.session_state.excluded_power_meters.append(pm)
+            if st.checkbox(
+                f"Exclude {pm} ({pm_counts[pm]} activities)",
+                value=pm in saved_excluded,
+                key=f"pm_exclude_{pm}",
+            ):
+                excluded_now.append(pm)
 
-        # Persist immediately so the choice survives browser restarts.
-        import json as _json
+        # Persist on every render (idempotent) so the choice survives
+        # browser restarts and is visible in the caption below.
         with open(config.vault_path() / "excluded_power_meters.json", "w") as f:
-            _json.dump(st.session_state.excluded_power_meters, f)
+            _json.dump(excluded_now, f)
 
-        excluded_count = sum(
-            db_pm.conn.execute(
-                "SELECT COUNT(*) FROM activities WHERE power_meter = ?", (pm,)
-            ).fetchone()[0]
-            for pm in st.session_state.excluded_power_meters
-        )
-        st.info(f"Excluding {excluded_count} activities from {len(st.session_state.excluded_power_meters)} power meter(s). Changes are saved — run 'Rebuild Analysis' to apply.")
+        excluded_count = sum(pm_counts[pm] for pm in excluded_now)
+        if excluded_now:
+            st.info(
+                f"Saved: excluding {excluded_count} activities from "
+                f"{len(excluded_now)} power meter(s) ({', '.join(excluded_now)}). "
+                "Run 'Rebuild Analysis' to apply."
+            )
+        else:
+            st.success("Saved: no power meters excluded — all power data is used.")
 
         if st.button(
             "🔄 Rebuild Analysis",

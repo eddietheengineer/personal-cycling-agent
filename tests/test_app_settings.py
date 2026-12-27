@@ -1,5 +1,6 @@
 """Tests for the Settings page: Garmin Connect, LLM settings, Memory Journal."""
 
+import json
 import os
 import sqlite3
 import sys
@@ -137,6 +138,70 @@ class TestGarminConnectSection:
         assert "Wellness Days" in metrics
         assert "Activities" in metrics
         assert "Routes" in metrics
+
+
+# ---------------------------------------------------------------------------
+# Power Meter Filter Tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def pm_vault(tmp_path):
+    """Vault whose activities carry power_meter values."""
+    vault = tmp_path / "pm_vault"
+    (vault / "data").mkdir(parents=True)
+    conn = sqlite3.connect(str(vault / "data" / "cycling_agent.sqlite"))
+    conn.execute("CREATE TABLE wellness (date TEXT PRIMARY KEY, weight REAL, resting_hr REAL, rmssd REAL, stress REAL, sleep_score REAL, sleep_hours REAL, steps INTEGER, spo2 REAL, body_battery_start REAL, body_battery_end REAL, calories REAL, active_calories REAL, distance_m REAL, min_hr REAL, max_hr REAL, updated_at TEXT NOT NULL DEFAULT (datetime('now')))")
+    conn.execute("CREATE TABLE activities (id TEXT PRIMARY KEY, start_date TEXT NOT NULL, activity_type TEXT, duration REAL, distance REAL, average_power REAL, max_power REAL, average_hr REAL, max_hr REAL, calories REAL, tss REAL, ifr REAL, normalized_power REAL, file_type TEXT, updated_at TEXT NOT NULL DEFAULT (datetime('now')), power_meter TEXT)")
+    conn.execute("CREATE TABLE morning_checkin (date TEXT PRIMARY KEY, soreness INTEGER, stress INTEGER, sleep_quality INTEGER, mood INTEGER, energy INTEGER, motivation INTEGER, caffeine INTEGER DEFAULT 0, alcohol INTEGER DEFAULT 0, late_meals INTEGER DEFAULT 0, updated_at TEXT NOT NULL DEFAULT (datetime('now')))")
+    conn.execute("CREATE TABLE sync_state (source TEXT PRIMARY KEY, last_synced_at TEXT NOT NULL, details TEXT, resume_offset INTEGER DEFAULT 0)")
+    conn.execute("CREATE TABLE activity_metrics (activity_id TEXT NOT NULL, ftp_used REAL, normalized_power REAL, intensity_factor REAL, tss REAL, variability_index REAL, w_prime_capacity REAL, w_prime_min_balance REAL, decoupling_drift REAL, duration_sec REAL, computed_at TEXT NOT NULL DEFAULT (datetime('now')), PRIMARY KEY (activity_id))")
+    conn.execute("CREATE TABLE activity_streams (id INTEGER PRIMARY KEY AUTOINCREMENT, activity_id TEXT NOT NULL, elapsed REAL NOT NULL, metric TEXT NOT NULL, value REAL NOT NULL)")
+    conn.execute("CREATE TABLE activity_routes (activity_id TEXT NOT NULL, latitude REAL NOT NULL, longitude REAL NOT NULL, sequence INTEGER NOT NULL, PRIMARY KEY (activity_id, sequence))")
+    conn.execute("INSERT INTO activities (id, start_date, activity_type, power_meter) VALUES ('garmin_1', '2026-08-17 10:00:00', 'road_biking', 'magene:38')")
+    conn.execute("INSERT INTO activities (id, start_date, activity_type, power_meter) VALUES ('garmin_2', '2026-08-30 10:00:00', 'mountain_biking', 'quarq:21765')")
+    conn.commit()
+    conn.close()
+    os.environ["CYCLING_AGENT_VAULT"] = str(vault)
+    os.environ["GARMIN_PERSONAL_API_KEY"] = ""
+    os.environ["PANDAS_PYARROW_TO_PYTHON"] = "deprecated"
+    yield vault
+    os.environ.pop("CYCLING_AGENT_VAULT", None)
+    os.environ.pop("GARMIN_PERSONAL_API_KEY", None)
+    os.environ.pop("PANDAS_PYARROW_TO_PYTHON", None)
+
+
+class TestPowerMeterFilter:
+    def test_saved_exclusions_reflected_and_rebuild_button(self, pm_vault):
+        (pm_vault / "excluded_power_meters.json").write_text('["magene:38"]')
+        app = AppTest.from_file(VISUALIZE_PATH)
+        _go(app, "Settings")
+        assert not app.exception
+        boxes = {c.key: c.value for c in app.checkbox if c.key.startswith("pm_exclude_")}
+        assert boxes == {"pm_exclude_magene:38": True, "pm_exclude_quarq:21765": False}
+        assert "rebuild_analysis" in [b.key for b in app.button]
+
+    def test_unchecking_persists_to_file(self, pm_vault):
+        (pm_vault / "excluded_power_meters.json").write_text('["magene:38"]')
+        app = AppTest.from_file(VISUALIZE_PATH)
+        _go(app, "Settings")
+        for c in app.checkbox:
+            if c.key == "pm_exclude_magene:38":
+                c.set_value(False)
+        app.run()
+        assert not app.exception
+        assert json.loads((pm_vault / "excluded_power_meters.json").read_text()) == []
+
+    def test_checking_persists_to_file(self, pm_vault):
+        (pm_vault / "excluded_power_meters.json").write_text("[]")
+        app = AppTest.from_file(VISUALIZE_PATH)
+        _go(app, "Settings")
+        for c in app.checkbox:
+            if c.key == "pm_exclude_quarq:21765":
+                c.set_value(True)
+        app.run()
+        assert not app.exception
+        assert json.loads((pm_vault / "excluded_power_meters.json").read_text()) == ["quarq:21765"]
 
 
 # ---------------------------------------------------------------------------
