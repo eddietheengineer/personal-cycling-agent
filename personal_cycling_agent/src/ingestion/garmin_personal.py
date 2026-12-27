@@ -511,7 +511,25 @@ def sync_garmin(
         sync_dates = _compute_sync_dates(last_synced, today, days, unbounded)
     if not sync_dates:
         db.close()
-        return {"wellness_records": 0, "with_hrv": 0}
+        return {"wellness_records": 0, "with_hrv": 0, "dates_considered": 0}
+
+    if len(sync_dates) > 30:
+        # Bulk endpoints do not reliably return a multi-year range in one
+        # call (observed: 0 records for a 2016-2026 backfill). Fetch in
+        # 30-day windows and sum; chunk calls take the date_range path.
+        totals = {"wellness_records": 0, "with_hrv": 0, "dates_considered": len(sync_dates)}
+        for i in range(0, len(sync_dates), 30):
+            chunk = sync_dates[i:i + 30]
+            part = sync_garmin(
+                db_path=db_path, progress_callback=progress_callback,
+                date_range=(chunk[0].isoformat(), chunk[-1].isoformat()),
+            )
+            totals["wellness_records"] += part.get("wellness_records", 0)
+            totals["with_hrv"] += part.get("with_hrv", 0)
+            totals["days_fetched"] = totals.get("days_fetched", 0) + part.get("days_fetched", 0)
+            totals["days_no_data"] = totals.get("days_no_data", 0) + part.get("days_no_data", 0)
+        db.close()
+        return totals
 
     start_s = min(sync_dates).strftime("%Y-%m-%d")
     end_s = max(sync_dates).strftime("%Y-%m-%d")
@@ -555,7 +573,9 @@ def sync_garmin(
         progress_callback(10, "Bulk data fetched, now fetching per-day HRV/sleep...")
 
     # --- Narrow to days with watch data not already in DB ---
-    bulk_dates = set(weight_by_date) | set(steps_by_date)
+    # Any daily summary counts: HRV/sleep can exist without steps/weight.
+    bulk_dates = set(weight_by_date) | set(steps_by_date) | set(summaries_by_date)
+    days_no_data = 0
     existing_dates = db.get_wellness_dates(oldest=start_s, newest=end_s)
     fetch_dates = [
         d for d in sync_dates
@@ -594,6 +614,7 @@ def sync_garmin(
                     day["spo2"], day["respiration_rate"], day["hydration_ml"],
                     day["intensity_minutes"], day["body_battery"], day["floors"],
                     day["sleep_score"], day["calories"]]):
+            days_no_data += 1
             logger.info(f"[personal] No wellness data for {target}")
             if date_range is None or not last_synced or target > last_synced:
                 db.set_last_synced("garmin_wellness", target)
@@ -629,7 +650,11 @@ def sync_garmin(
         time.sleep(GARMIN_WELLNESS_POLL_INTERVAL)
 
     db.close()
-    return {"wellness_records": total_stored, "with_hrv": total_with_hrv}
+    return {
+        "wellness_records": total_stored, "with_hrv": total_with_hrv,
+        "dates_considered": len(sync_dates), "days_fetched": len(fetch_dates),
+        "days_no_data": days_no_data,
+    }
 
 
 # ── activity sync (Personal API, via the shared pipeline) ─────────────

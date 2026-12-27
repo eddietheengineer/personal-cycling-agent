@@ -218,9 +218,10 @@ class TestUnboundedForwardCatchUp:
     def test_forward_catch_up_from_past_last_synced(self):
         today = date(2026, 10, 10)
         api = self._run_unbounded("2026-09-01", today)
-        args = api.weight_range.call_args[0]
-        assert args[0] == "2026-09-02"  # last_synced + 1 day
-        assert args[1] == "2026-10-10"  # today
+        calls = api.weight_range.call_args_list
+        assert len(calls) == 2  # 39 days fetched in 30-day windows
+        assert calls[0][0][0] == "2026-09-02"  # last_synced + 1 day
+        assert calls[-1][0][1] == "2026-10-10"  # today
 
     def test_already_up_to_date_makes_no_client_calls(self):
         today = date(2026, 10, 10)

@@ -2150,14 +2150,19 @@ def _render_garmin_setup():
     if not wellness_gaps:
         st.success("✅ No missing wellness days up to the last sync.")
     else:
+        shown = wellness_gaps[-20:]
         st.warning(
-            f"⚠️ {len(wellness_gaps)} missing wellness day(s) up to "
-            f"{last_wellness or 'last sync'}: {', '.join(wellness_gaps)}"
+            f"⚠️ {len(wellness_gaps)} missing wellness day(s) in the last "
+            f"90 days up to {last_wellness or 'last sync'} "
+            f"({wellness_gaps[0]} … {wellness_gaps[-1]}): "
+            f"{', '.join(shown)}"
+            + (f" (+{len(wellness_gaps) - len(shown)} more)" if len(shown) < len(wellness_gaps) else "")
         )
         st.caption(
             "These days were passed by the sync cursor but have no row. "
             "They may have no Garmin data (watch not worn) — backfill "
-            "re-fetches the range and only stores days with data."
+            "re-fetches the range in 30-day windows and only stores "
+            "days with data. Older history is not checked."
         )
         if st.button(
             f"🔄 Backfill {len(wellness_gaps)} missing day(s)",
@@ -2475,6 +2480,18 @@ def _display_sync_results(result: dict) -> None:
         recs = w.get("wellness_records", 0)
         hrv = w.get("with_hrv", 0)
         st.write(f"**Wellness:** {recs} record(s) synced{f' ({hrv} with HRV)' if hrv else ''}")
+        if recs == 0:
+            considered = w.get("dates_considered", 0)
+            fetched = w.get("days_fetched", 0)
+            no_data = w.get("days_no_data", 0)
+            if considered == 0:
+                st.caption("Already up to date — no new dates to sync.")
+            elif fetched == 0:
+                st.caption(f"Garmin returned no daily data for the {considered} date(s) considered.")
+            elif no_data:
+                st.caption(f"{fetched} date(s) fetched, {no_data} had no wellness data to store.")
+            else:
+                st.caption(f"{fetched} date(s) fetched, none stored.")
 
     # Activities summary
     if "activities" in result:

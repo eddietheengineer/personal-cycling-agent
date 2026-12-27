@@ -175,10 +175,9 @@ class BackgroundSync:
                 self._result.update(progress=90, stage="Activity sync complete")
                 self._notify(90, "Activity sync complete")
 
-            result = {
-                "wellness": wellness_counts,
-                "activities": activity_counts,
-            }
+            result = {"wellness": wellness_counts}
+            if date_range is None:
+                result["activities"] = activity_counts
 
             # Phase 3: Run analytics if requested
             if run_analyze_after:

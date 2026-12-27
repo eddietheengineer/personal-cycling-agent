@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.9
+
+- **Missing-days check fixed**: gap list is now limited to the last 90 days (was dumping 2,019 sparse-history days since 2016), and backfill fetches in 30-day windows instead of one multi-year request that returned 0 records. Days with a daily summary but no steps/weight are now fetched too, and a 0-record sync explains why.
+
 ## 1.0.8
 
 - **Missing wellness days check**: Settings now lists calendar days passed by the sync cursor with no wellness row, and a one-click backfill re-fetches just that range without wiping existing data or moving the cursor backwards.

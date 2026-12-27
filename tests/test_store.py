@@ -129,6 +129,13 @@ class TestFindWellnessGaps:
         instance.set_last_synced("garmin_wellness", "2025-01-18")
         assert instance.find_wellness_gaps() == ["2025-01-15", "2025-01-17", "2025-01-18"]
 
+    def test_gaps_limited_to_recent_window(self, db):
+        instance, _ = db
+        instance.store_wellness([{"date": "2016-07-25", "weight": 72.0}])
+        instance.set_last_synced("garmin_wellness", "2026-12-27")
+        gaps = instance.find_wellness_gaps()
+        assert gaps and gaps[0] >= "2026-09-29" and len(gaps) <= 90
+
     def test_days_after_cursor_are_not_gaps(self, db):
         instance, _ = db
         instance.store_wellness([{"date": "2025-01-14", "weight": 72.0}])
