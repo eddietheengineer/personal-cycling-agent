@@ -2431,6 +2431,18 @@ def _render_garmin_setup():
             ).fetchone()[0]
             pm_counts[pm] = cnt
 
+        # Analysis status: what Trends actually has to plot.
+        tss_row = db_pm.conn.execute(
+            "SELECT COUNT(*) AS n, MAX(substr(a.start_date, 1, 10)) AS last_tss "
+            "FROM activity_metrics m JOIN activities a ON a.id = m.activity_id "
+            "WHERE m.tss IS NOT NULL"
+        ).fetchone()
+        st.caption(
+            f"Analysis status: {tss_row['n']} activities with TSS"
+            f"{f', latest {tss_row['last_tss']}' if tss_row['last_tss'] else ' (none yet)'} "
+            "— Trends plots only activities with TSS/CP."
+        )
+
         # Initial checkbox state comes from the saved file; on reruns
         # Streamlit returns each checkbox's stored value, so derive the
         # exclusion set directly from the widgets (no parallel
@@ -2484,8 +2496,36 @@ def _render_garmin_setup():
                 def _rebuild_work(cb):
                     cb(0, "Running analytics...")
                     run_analyze()
+                    cb(90, "Summarizing...")
+                    summary: dict = {"ok": True}
+                    try:
+                        from src.db.store import CyclingDB as _CyclingDB
+                        import json as _json
+                        _db = _CyclingDB(str(config.db_path("cycling_agent.sqlite")))
+                        _row = _db.conn.execute(
+                            "SELECT COUNT(*) AS n, MAX(substr(a.start_date, 1, 10)) AS last_tss "
+                            "FROM activity_metrics m JOIN activities a ON a.id = m.activity_id "
+                            "WHERE m.tss IS NOT NULL"
+                        ).fetchone()
+                        _total = _db.conn.execute(
+                            "SELECT COUNT(*) FROM activities"
+                        ).fetchone()[0]
+                        _db.close()
+                        summary.update(
+                            activities_total=_total,
+                            activities_with_tss=_row["n"],
+                            last_tss_date=_row["last_tss"],
+                        )
+                        try:
+                            summary["excluded"] = _json.loads(
+                                (config.vault_path() / "excluded_power_meters.json").read_text()
+                            )
+                        except (OSError, ValueError):
+                            summary["excluded"] = []
+                    except Exception as exc:  # summary only; analyze already ran
+                        summary["summary_error"] = str(exc)
                     cb(100, "Done.")
-                    return {}
+                    return summary
 
                 background_task(_rebuild_work, result_key="rebuild_analysis")
                 st.session_state.rearsing = True
@@ -2534,6 +2574,23 @@ def _display_sync_results(result: dict) -> None:
         processed = a.get("activities_processed", 0)
         streams = a.get("stream_records", 0)
         st.write(f"**Activities:** {processed} processed, {streams} stream records")
+
+    # Rebuild Analysis summary
+    if "rebuild_analysis" in result:
+        rb = result["rebuild_analysis"] or {}
+        if rb.get("summary_error"):
+            st.warning(f"Rebuild finished but summary failed: {rb['summary_error']}")
+        else:
+            st.write(
+                f"**Rebuild Analysis:** {rb.get('activities_with_tss', '?')} of "
+                f"{rb.get('activities_total', '?')} activities now have TSS"
+                f"{f', latest {rb['last_tss_date']}' if rb.get('last_tss_date') else ' (none)'}."
+            )
+            if rb.get("excluded"):
+                st.warning(
+                    f"Excluded power meters still active: {', '.join(rb['excluded'])} — "
+                    "their rides were skipped. Uncheck them above and rebuild again."
+                )
 
     # Analysis summary
     if "analysis" in result:

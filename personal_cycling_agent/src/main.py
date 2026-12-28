@@ -209,9 +209,15 @@ def run_analyze() -> dict:
         # Walk chronologically, building CP over time.
         # CP = max ride_cp from last 90 days (intervals.icu style).
         # Starts at 0 until the first ride with power data.
+        def _env_int(name: str, default: int) -> int:
+            try:
+                return int(os.environ.get(name, "") or default)
+            except ValueError:
+                return default
+
         _profile = {
-            "resting_hr": int(os.environ.get("RESTING_HR", 70)),
-            "max_hr": int(os.environ.get("MAX_HR", 190)),
+            "resting_hr": _env_int("RESTING_HR", 70),
+            "max_hr": _env_int("MAX_HR", 190),
             "gender": os.environ.get("GENDER", "male"),
         }
         try:
