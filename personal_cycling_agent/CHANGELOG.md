@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.16
+
+- **Rebuild Analysis / boot analyze no longer OOM-killed on HA**: `run_analyze` batch-loaded every stream row for every activity into memory and the kernel killed the process mid-analyze (no metrics, no error shown). Streams are now fetched lazily, one activity at a time (peak RSS 256 MB on the full history).
+
 ## 1.0.15
 
 - **Rebuild Analysis no longer drops you back to Dashboard**: the background-task wait blocked the script thread for the whole analyze; on reconnect Streamlit restarted with a fresh session (nav reset to Dashboard). The wait is now a non-blocking progress + short rerun poll, keeping the session alive.

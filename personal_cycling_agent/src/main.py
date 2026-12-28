@@ -242,32 +242,22 @@ def run_analyze() -> dict:
         last_three_dim_date: date | None = None
         hr_calibration_pairs: list[dict] = []
 
-        # --- Batch-fetch all streams for all activities (single query) ---
+        # --- Fetch streams lazily, one activity at a time ---
         # Stream keys use the full activity id (e.g. "garmin_12345").
-        stream_ids = []
-        for act in activity_dicts:
-            aid = act.get("id", "")
-            if not aid:
-                continue
-            stream_ids.append(aid)
+        # The old single batch query loaded every stream row for every
+        # activity into memory and OOM-killed the process on the HA
+        # add-on; per-activity fetches bound peak memory to one ride.
+        _stream_cache: dict[tuple[str, str], list] = {}
 
-        if stream_ids:
-            placeholders = ",".join("?" for _ in stream_ids)
-            all_streams = db.conn.execute(
-                f"SELECT activity_id, metric, elapsed, value FROM activity_streams "
-                f"WHERE activity_id IN ({placeholders}) ORDER BY activity_id, metric, elapsed",
-                stream_ids,
-            ).fetchall()
-
-            # Group by (activity_id, metric)
-            streams_by_id_metric: dict[tuple[str, str], list[sqlite3.Row]] = {}
-            for row in all_streams:
-                key = (row["activity_id"], row["metric"])
-                if key not in streams_by_id_metric:
-                    streams_by_id_metric[key] = []
-                streams_by_id_metric[key].append(row)
-        else:
-            streams_by_id_metric = {}
+        def _fetch_streams(sid: str, metric: str):
+            key = (sid, metric)
+            if key not in _stream_cache:
+                _stream_cache[key] = db.conn.execute(
+                    "SELECT activity_id, metric, elapsed, value FROM activity_streams "
+                    "WHERE activity_id = ? AND metric = ? ORDER BY elapsed",
+                    (sid, metric),
+                ).fetchall()
+            return _stream_cache[key]
 
         # --- Batch-fetch all ride_cp values for rolling CP computation ---
         ride_cp_rows = db.conn.execute(
@@ -300,18 +290,16 @@ def run_analyze() -> dict:
 
             stream_id = activity_id
 
-            def _get_streams(sid: str, metric: str):
-                return streams_by_id_metric.get((sid, metric), [])
-
-            power_rows = _get_streams(stream_id, "power")
+            power_rows = _fetch_streams(stream_id, "power")
             power_samples = _deduplicate_samples(power_rows) if power_rows else []
 
-            hr_rows = _get_streams(stream_id, "heart_rate")
+            hr_rows = _fetch_streams(stream_id, "heart_rate")
             hr_samples = _deduplicate_samples(hr_rows) if hr_rows else []
 
-            dfa_rows = _get_streams(stream_id, "dfa_a1")
+            dfa_rows = _fetch_streams(stream_id, "dfa_a1")
             dfa_samples = [float(r["value"]) for r in dfa_rows] if dfa_rows else []
             duration = len(power_samples) if power_samples else 0
+            _stream_cache.clear()
 
             # Parse activity date
             act_date_str = act.get("start_date", "")[:10]
