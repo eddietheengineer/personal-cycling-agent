@@ -17,6 +17,7 @@ NOTE on units from Garmin Connect:
 
 import os
 import sys
+import time
 import queue
 import logging
 logging.basicConfig(level=logging.WARNING)
@@ -312,10 +313,16 @@ def _render_sync_progress(origin: str) -> None:
             _clear_sync_flags()
             st.rerun()
         else:
-            result = _wait_for_task(bg, syncing_key="syncing", rearsing_key="rearsing")
-            if result is not None:
-                st.session_state.sync_result = result
-            _clear_sync_flags()
+            # Non-blocking poll: never block the script thread for the
+            # task's duration (the old _wait_for_task loop held it for
+            # minutes; on reconnect Streamlit restarts with a fresh
+            # session, losing nav_page). Show progress, sleep briefly,
+            # and rerun so the session stays alive.
+            st.progress(
+                snap["progress"] / 100.0,
+                text=f"Sync: {snap['stage']}",
+            )
+            time.sleep(2)
             st.rerun()
 
 # ---------------------------------------------------------------------------

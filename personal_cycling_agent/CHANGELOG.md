@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.15
+
+- **Rebuild Analysis no longer drops you back to Dashboard**: the background-task wait blocked the script thread for the whole analyze; on reconnect Streamlit restarted with a fresh session (nav reset to Dashboard). The wait is now a non-blocking progress + short rerun poll, keeping the session alive.
+
 ## 1.0.14
 
 - **Rebuild Analysis now reports back**: after a rebuild, Settings shows how many activities have TSS and the latest TSS date, and warns if power meters are still excluded (their rides were skipped). The filter also shows a live "Analysis status" caption. `run_analyze` no longer crashes on a non-numeric `RESTING_HR`/`MAX_HR` env value.
