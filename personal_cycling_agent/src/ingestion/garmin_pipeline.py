@@ -7,7 +7,11 @@ Activity discovery + FIT download run through a small client interface
 batch pipeline stays decoupled from the API client.
 """
 
+import bisect
+import hashlib
+import re
 import logging
+import shutil
 import time
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
@@ -73,6 +77,8 @@ class FitParseResult:
     power_meter: str | None = None
     # GPS route points in record order, as (latitude, longitude, elapsed_sec).
     route_points: list[tuple[float, float, float | None]] = field(default_factory=list)
+    # Timestamp of the first record (timezone-aware, as decoded by fitdecode).
+    start_time: datetime | None = None
 
 
 def _parse_fit_frames(fit_path: "Path", extract_power_meter: bool = False) -> FitParseResult | None:
@@ -92,6 +98,7 @@ def _parse_fit_frames(fit_path: "Path", extract_power_meter: bool = False) -> Fi
     route_points: list[tuple[float, float]] = []
 
     first_ts: float | None = None
+    start_time: datetime | None = None
 
     # Session-level metrics
     duration_ms: float | None = None
@@ -180,6 +187,8 @@ def _parse_fit_frames(fit_path: "Path", extract_power_meter: bool = False) -> Fi
                 continue
             ts = ts_field.value
 
+            if first_ts is None:
+                start_time = ts if isinstance(ts, datetime) else None
             if hasattr(ts, "timestamp"):
                 ts = ts.timestamp()
 
@@ -242,6 +251,7 @@ def _parse_fit_frames(fit_path: "Path", extract_power_meter: bool = False) -> Fi
         max_power=max_power,
         power_meter=power_meter,
         route_points=route_points,
+        start_time=start_time,
     )
 
 
@@ -965,7 +975,15 @@ def _parse_fit_file(
     if result is None:
         logger.warning("fitdecode not installed — cannot parse FIT files")
         return 0
+    return _store_parse_result(activity_id, result, db)
 
+
+def _store_parse_result(
+    activity_id: int,
+    result: FitParseResult,
+    db: CyclingDB,
+) -> int:
+    """Store a parsed FIT/TCX result: routes, raw session, and streams."""
     # Store GPS route points so Reparse FIT also (re)builds the Map heatmap.
     if result.route_points:
         try:
@@ -1014,9 +1032,360 @@ def _parse_fit_file(
             total_stored += db.store_activity_streams(f"garmin_{activity_id}", metric, values)
 
     logger.info(
-        f"Parsed FIT for activity {activity_id}: "
+        f"Parsed activity {activity_id}: "
         f"{len(result.power_values)} power, {len(result.hr_values)} HR, "
         f"{len(result.cadence_values)} cadence, {len(result.speed_values)} speed, "
         f"{len(result.altitude_values)} altitude samples"
     )
     return total_stored
+
+
+# ── TCX parsing ───────────────────────────────────────────────────────
+
+_TCX_SPORT_MAP = {
+    "biking": "cycling",
+    "running": "running",
+    "swimming": "swimming",
+    "walking": "walking",
+    "other": "other",
+}
+
+
+def _tcx_local(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1]
+
+
+def _tcx_children(elem, name: str):
+    return [c for c in elem if _tcx_local(c.tag) == name]
+
+
+def _tcx_first(elem, name: str):
+    for c in elem.iter():
+        if _tcx_local(c.tag) == name:
+            return c
+    return None
+
+
+def _tcx_float(elem, name: str) -> float | None:
+    child = _tcx_first(elem, name)
+    if child is None or not child.text:
+        return None
+    try:
+        return float(child.text)
+    except ValueError:
+        return None
+
+
+def _tcx_time(text: str | None) -> datetime | None:
+    if not text:
+        return None
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def parse_tcx_file(tcx_path: "Path") -> FitParseResult | None:
+    """Parse a TCX (Training Center XML) file into a FitParseResult.
+
+    Namespace-agnostic. Session metrics are derived from the trackpoints:
+    duration from first/last Time, distance from the maximum
+    DistanceMeters, averages/maxima from the per-trackpoint values.
+    Returns None if the file has no usable trackpoints.
+    """
+    import xml.etree.ElementTree as ET
+
+    try:
+        root = ET.parse(str(tcx_path)).getroot()
+    except Exception as e:
+        logger.warning(f"Failed to parse TCX {tcx_path}: {e}")
+        return None
+
+    activity = _tcx_first(root, "Activity")
+    if activity is None:
+        return None
+    sport_raw = (activity.get("Sport") or "").lower()
+    sport = _TCX_SPORT_MAP.get(sport_raw, sport_raw or None)
+
+    # Fallback start: the Activity Id is an ISO timestamp in UTC.
+    id_elem = _tcx_first(activity, "Id")
+    fallback_start = _tcx_time(id_elem.text if id_elem is not None else None)
+
+    power_values: list[tuple[float, float]] = []
+    hr_values: list[tuple[float, float]] = []
+    cadence_values: list[tuple[float, float]] = []
+    speed_values: list[tuple[float, float]] = []
+    altitude_values: list[tuple[float, float]] = []
+    route_points: list[tuple[float, float, float | None]] = []
+
+    first_ts: datetime | None = None
+    last_ts: datetime | None = None
+    max_distance: float | None = None
+    hr_all: list[float] = []
+    power_all: list[float] = []
+    cadence_all: list[float] = []
+
+    for tp in activity.iter():
+        if _tcx_local(tp.tag) != "Trackpoint":
+            continue
+        time_elem = _tcx_first(tp, "Time")
+        ts = _tcx_time(time_elem.text if time_elem is not None else None)
+        if ts is None or ts.year < 2000:
+            # Some iBike exports repeat a 1903 placeholder timestamp.
+            continue
+        if first_ts is None:
+            first_ts = ts
+        last_ts = ts
+        elapsed = (ts - first_ts).total_seconds()
+
+        pos = _tcx_first(tp, "Position")
+        if pos is not None:
+            lat = _tcx_float(pos, "LatitudeDegrees")
+            lon = _tcx_float(pos, "LongitudeDegrees")
+            if lat is not None and lon is not None:
+                route_points.append((lat, lon, elapsed))
+
+        alt = _tcx_float(tp, "AltitudeMeters")
+        if alt is not None:
+            altitude_values.append((elapsed, alt))
+        dist = _tcx_float(tp, "DistanceMeters")
+        if dist is not None:
+            max_distance = dist if max_distance is None else max(max_distance, dist)
+        hr_elem = _tcx_first(tp, "HeartRateBpm")
+        hr = _tcx_float(hr_elem, "Value") if hr_elem is not None else None
+        if hr is not None:
+            hr_values.append((elapsed, hr))
+            hr_all.append(hr)
+        cad = _tcx_float(tp, "Cadence")
+        if cad is not None:
+            cadence_values.append((elapsed, cad))
+            cadence_all.append(cad)
+        spd = _tcx_float(tp, "Speed")
+        if spd is not None:
+            speed_values.append((elapsed, spd))
+        watts = _tcx_float(tp, "Watts")
+        if watts is not None:
+            power_values.append((elapsed, watts))
+            power_all.append(watts)
+
+    if first_ts is None:
+        return None
+
+    return FitParseResult(
+        power_values=power_values,
+        hr_values=hr_values,
+        cadence_values=cadence_values,
+        speed_values=speed_values,
+        altitude_values=altitude_values,
+        duration_ms=(last_ts - first_ts).total_seconds() if last_ts else None,
+        distance_m=max_distance,
+        sport=sport,
+        avg_hr=sum(hr_all) / len(hr_all) if hr_all else None,
+        max_hr=max(hr_all) if hr_all else None,
+        calories=None,
+        avg_cadence=sum(cadence_all) / len(cadence_all) if cadence_all else None,
+        max_cadence=max(cadence_all) if cadence_all else None,
+        avg_power=sum(power_all) / len(power_all) if power_all else None,
+        max_power=max(power_all) if power_all else None,
+        route_points=route_points,
+        start_time=first_ts,
+    )
+
+
+def _parse_local_file_frames(path: "Path") -> FitParseResult | None:
+    """Parse a local .fit or .tcx file into a FitParseResult."""
+    if path.suffix.lower() == ".tcx":
+        return parse_tcx_file(path)
+    return _parse_fit_frames(path)
+
+
+# ── Local FIT import (no network) ─────────────────────────────────────
+
+# Existing activities are matched by start time. The filename timestamp is
+# the primary key: it matches ``start_time_local`` for every activity
+# already in the DB, whereas FIT record timestamps are UTC and the device
+# timezone was not always the system timezone (some files convert to a
+# start 1-2h off). The FIT first-record time (converted to the system
+# local timezone) is only a fallback for unparseable filenames, e.g.
+# ``2011-12-21-11-04-00-fixed.fit``, whose first record is 15s later.
+_LOCAL_IMPORT_DUP_WINDOW_S = 180
+_FILENAME_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})-(\d{2})-(\d{2})-(\d{2})(?:-.*)?\.fit$")
+
+
+def import_local_files(
+    sources: "str | Path | list[str | Path]",
+    db_path: str | None = None,
+    progress_callback: "Callable[[int, str], None] | None" = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Import local .fit/.tcx files (folders or individual files) not yet in the DB.
+
+    Unlike the Garmin sync, these files have no Garmin activity ID. Each
+    imported file is stored under a deterministic synthetic negative ID
+    (``-<epoch of local start time>``) and copied to ``raw/fit/`` (FIT) or
+    ``raw/tcx/`` (TCX) so it persists with the vault. ``activities`` is
+    rebuilt via ``refresh_activities()`` at the end.
+
+    Files are deduplicated by SHA-256 (the same ride can appear in two
+    year folders) and skipped when an existing activity starts within
+    ``_LOCAL_IMPORT_DUP_WINDOW_S`` seconds of the file's start.
+
+    Returns counts plus the local start times imported / skipped.
+    """
+    if isinstance(sources, (str, Path)):
+        sources = [sources]
+    paths: list[Path] = []
+    for s in sources:
+        p = Path(s).expanduser()
+        if p.is_dir():
+            paths.extend(sorted(p.rglob("*.fit")))
+            paths.extend(sorted(p.rglob("*.tcx")))
+        elif p.is_file() and p.suffix.lower() in (".fit", ".tcx"):
+            paths.append(p)
+        else:
+            raise FileNotFoundError(f"Local activity source not found: {p}")
+
+    if db_path is None:
+        db_path = str(config.db_path("cycling_agent.sqlite"))
+
+    # Collect and deduplicate by content hash.
+    seen_hashes: set[str] = set()
+    candidates: list[Path] = []
+    for path in paths:
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        if digest in seen_hashes:
+            logger.info(f"Skipping duplicate activity file content: {path}")
+            continue
+        seen_hashes.add(digest)
+        candidates.append(path)
+    logger.info(f"Found {len(candidates)} unique local activity files")
+
+    db = CyclingDB(db_path)
+    try:
+        existing_epochs: list[float] = []
+        for (start,) in db._exec("SELECT start_time_local FROM raw_activities").fetchall():
+            try:
+                existing_epochs.append(
+                    datetime.strptime(start, "%Y-%m-%d %H:%M:%S").timestamp()
+                )
+            except (TypeError, ValueError):
+                continue
+        existing_epochs.sort()
+        existing_ids = {
+            row[0] for row in db._exec("SELECT garmin_id FROM raw_activities").fetchall()
+        }
+
+        fit_dir = config.vault_path() / "raw" / "fit"
+        fit_dir.mkdir(parents=True, exist_ok=True)
+        tcx_dir = config.vault_path() / "raw" / "tcx"
+        tcx_dir.mkdir(parents=True, exist_ok=True)
+
+        imported: list[str] = []
+        skipped: list[str] = []
+        failed: list[str] = []
+
+        for i, fit_path in enumerate(candidates):
+            if progress_callback is not None:
+                progress_callback(
+                    int(i / max(len(candidates), 1) * 100),
+                    f"Importing local FIT: {fit_path.name} ({i + 1}/{len(candidates)})",
+                )
+            try:
+                result = _parse_local_file_frames(fit_path)
+            except Exception as e:
+                logger.warning(f"Failed to parse {fit_path}: {type(e).__name__}: {e}")
+                failed.append(str(fit_path))
+                continue
+            if result is None or result.start_time is None:
+                logger.warning(f"Could not parse start time: {fit_path}")
+                failed.append(str(fit_path))
+                continue
+
+            # Primary start: filename timestamp (local). Fallback: first
+            # FIT record converted to the system local timezone.
+            m = _FILENAME_TS_RE.match(fit_path.name)
+            if m:
+                local_start = datetime(
+                    int(m.group(1)[:4]), int(m.group(1)[5:7]), int(m.group(1)[8:10]),
+                    int(m.group(2)), int(m.group(3)), int(m.group(4)),
+                )
+            else:
+                local_start = result.start_time.astimezone()
+            start_local = local_start.strftime("%Y-%m-%d %H:%M:%S")
+            start_epoch = local_start.timestamp()
+
+            # Duplicate if either candidate start is within the window of
+            # an existing activity.
+            start_candidates = [start_epoch]
+            if m:
+                start_candidates.append(result.start_time.astimezone().timestamp())
+            if any(
+                abs(existing_epochs[j] - cand) <= _LOCAL_IMPORT_DUP_WINDOW_S
+                for cand in start_candidates
+                for j in (bisect.bisect_left(existing_epochs, cand) - 1,
+                           bisect.bisect_left(existing_epochs, cand))
+                if 0 <= j < len(existing_epochs)
+            ):
+                skipped.append(start_local)
+                continue
+
+            synthetic_id = -int(start_epoch)
+            if synthetic_id in existing_ids:
+                skipped.append(start_local)
+                continue
+
+            if dry_run:
+                imported.append(start_local)
+                continue
+
+            if fit_path.suffix.lower() == ".tcx":
+                dest = tcx_dir / f"{synthetic_id}.tcx"
+            else:
+                dest = fit_dir / f"{synthetic_id}.fit"
+            shutil.copyfile(fit_path, dest)
+            db.store_raw_activity(
+                synthetic_id,
+                {
+                    "startTimeLocal": start_local,
+                    "activityTypeKey": result.sport or "cycling",
+                    "duration": result.duration_ms,
+                    "distance": result.distance_m,
+                    "avgPower": result.avg_power,
+                    "maxPower": result.max_power,
+                    "avgHeartRate": result.avg_hr,
+                    "maxHeartRate": result.max_hr,
+                    "calories": result.calories,
+                },
+            )
+            try:
+                _store_parse_result(synthetic_id, result, db)
+            except Exception as e:
+                logger.warning(f"Failed to store {fit_path}: {type(e).__name__}: {e}")
+                dest.unlink(missing_ok=True)
+                db._exec("DELETE FROM raw_activities WHERE garmin_id = ?", (synthetic_id,))
+                db._commit()
+                failed.append(str(fit_path))
+                continue
+            existing_ids.add(synthetic_id)
+            existing_epochs.insert(bisect.bisect_left(existing_epochs, start_epoch), start_epoch)
+            imported.append(start_local)
+
+        if imported and not dry_run:
+            refreshed = db.refresh_activities()
+            logger.info(f"Refreshed {refreshed} activities after local file import")
+    finally:
+        db.close()
+
+    return {
+        "found": len(candidates),
+        "imported": len(imported),
+        "skipped_duplicates": len(skipped),
+        "failed": len(failed),
+        "imported_starts": imported,
+        "skipped_starts": skipped,
+        "failed_files": failed,
+    }
+
+
+# Backwards-compatible alias (FIT-only name from the original importer).
+import_local_fit_files = import_local_files

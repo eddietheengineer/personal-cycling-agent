@@ -2291,6 +2291,57 @@ def _render_garmin_setup():
             st.rerun()
 
 
+    # ── Upload activity files (TCX / FIT) ────────────────────────────
+    st.subheader("Upload Activity Files")
+    st.caption(
+        "Upload .tcx or .fit files from a watch, computer, or export. "
+        "Duplicates (same start time as an existing activity) are skipped. "
+        "Imported files are stored in the vault and included in future analyses."
+    )
+    uploaded = st.file_uploader(
+        "Activity files",
+        type=["tcx", "fit"],
+        accept_multiple_files=True,
+        key="activity_file_upload",
+    )
+    if uploaded:
+        if st.button(
+            f"📥 Import {len(uploaded)} file(s)",
+            use_container_width=True,
+            key="import_uploaded_files",
+            disabled=bool(st.session_state.get("syncing") or st.session_state.get("rearsing")),
+        ):
+            import tempfile
+            from pathlib import Path as _Path
+            from src.ingestion.garmin_pipeline import import_local_files
+
+            with tempfile.TemporaryDirectory() as _tmp:
+                _paths = []
+                for _f in uploaded:
+                    _dest = _Path(_tmp) / _f.name
+                    _dest.write_bytes(_f.getvalue())
+                    _paths.append(_dest)
+                with st.spinner(f"Importing {len(_paths)} file(s)…"):
+                    _result = import_local_files(
+                        _paths, db_path=str(config.db_path("cycling_agent.sqlite"))
+                    )
+            st.session_state["upload_import_result"] = _result
+            st.rerun()
+
+    if st.session_state.get("upload_import_result"):
+        _r = st.session_state["upload_import_result"]
+        st.session_state["upload_import_result"] = None
+        if _r["imported"]:
+            st.success(
+                f"Imported {_r['imported']} new activit{'y' if _r['imported'] == 1 else 'ies'}"
+                + (f" ({', '.join(_r['imported_starts'])})" if _r["imported_starts"] else "")
+                + (f"; skipped {_r['skipped_duplicates']} duplicate(s)" if _r["skipped_duplicates"] else "")
+            )
+        elif _r["skipped_duplicates"]:
+            st.info(f"All {len(uploaded or [])} file(s) already in the database — no duplicates imported.")
+        if _r["failed"]:
+            st.error(f"Failed to parse {len(_r['failed_files'])} file(s): {', '.join(_r['failed_files'])}")
+
     # ── Render progress dialog ───────────────────────────────────────
     _render_sync_progress(origin="settings")
 

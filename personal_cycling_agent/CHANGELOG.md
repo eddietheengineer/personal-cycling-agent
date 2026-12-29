@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.17
+
+- **Upload activity files from the browser**: Settings now has an "Upload Activity Files" section accepting `.tcx` and `.fit` files. Uploaded activities are parsed, deduplicated against existing start times, and stored in the vault — no local folders or Garmin sync needed.
+- **Local FIT/TCX import**: added `import_local_files()` for importing FIT and TCX files from local folders (e.g. the 2011–2015 year folders) that have no Garmin activity ID, under synthetic negative IDs.
+
 ## 1.0.16
 
 - **Rebuild Analysis / boot analyze no longer OOM-killed on HA**: `run_analyze` batch-loaded every stream row for every activity into memory and the kernel killed the process mid-analyze (no metrics, no error shown). Streams are now fetched lazily, one activity at a time (peak RSS 256 MB on the full history).
