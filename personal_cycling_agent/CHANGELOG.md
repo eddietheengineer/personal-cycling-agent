@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.21
+
+- Fixed stale outlier rows surviving the bad-power filter: flagged rides now have their old `activity_metrics` row deleted (and their stale `ride_cp` purged from the rolling 90-day CP window), so Trends no longer keeps plotting 500+ W CP peaks after a rebuild.
+
 ## 1.0.20
 
 - Fixed a crash in the new Power Data Filter: float `value` with int `min_value`/`max_value`/`step` raised `StreamlitMixedNumericTypesError` on the Settings page.

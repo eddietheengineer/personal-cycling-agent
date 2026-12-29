@@ -452,6 +452,25 @@ def run_analyze() -> dict:
                         power_outlier = True
                 if power_outlier:
                     ride_cp_est = None
+                    # Metrics merge on store and are never deleted, so a
+                    # previously computed row for this ride would keep
+                    # plotting in Trends. Drop it; the HR block below
+                    # re-stores hr_tss/hr_trimp if applicable.
+                    db._exec(
+                        "DELETE FROM activity_metrics WHERE activity_id = ?",
+                        (activity_id,),
+                    )
+                    db._commit()
+                    # Also drop any stale pre-fetched ride_cp for this
+                    # ride, or the rolling 90-day CP window keeps using it.
+                    if act_date is not None:
+                        d = act_date_str_fmt
+                        if d in ride_cp_by_date:
+                            del ride_cp_by_date[d]
+                            idx = bisect.bisect_left(sorted_cp_dates, d)
+                            if idx < len(sorted_cp_dates) and sorted_cp_dates[idx] == d:
+                                sorted_cp_dates.pop(idx)
+                                sorted_cp_values.pop(idx)
             if ride_cp_est is not None:
                 accepted_ride_cps.append(ride_cp_est)
                 db.store_activity_metrics(activity_id, {"ride_cp": ride_cp_est})
