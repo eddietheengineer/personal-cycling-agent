@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.19
+
+- **Configurable bad-power filter (Settings → Power Data Filter)**: rides whose power data looks bad are skipped for power metrics (HR-based TSS instead) when their CP exceeds an absolute cap, exceeds a factor × the median of prior rides, or shows high power at low HR. Replaces hand-maintained exclusion lists; the iBike (wind/grade power, 2011–2012) is now identified by its record fields instead of mis-tagging every Edge 500 ride `garmin:979`.
+
 ## 1.0.18
 
 - **Glitch power samples clamped to 0 W**: FIT record power below 0 or above 2000 W (uint16-wrap glitches like 65505 W, i.e. −31 as int16, from the old Garmin Vector) is now stored as 0 W at parse time, and session `max_power` is recomputed from the cleaned records. Charts and all analytics see the same cleaned values.

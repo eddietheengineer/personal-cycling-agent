@@ -36,6 +36,43 @@ logger = logging.getLogger(__name__)
 # streams, charts, and every downstream metric see the same value.
 MAX_PLAUSIBLE_POWER_W = 2000.0
 
+# Record fields only the iBike (wind/grade-based power) writes. Modern
+# trainer rides also carry `resistance` alone, so require grade +
+# time_from_course together.
+_IBIKE_RECORD_FIELDS = {"grade", "time_from_course"}
+
+
+def _is_power_device(frame) -> bool:
+    return any(
+        f.name in ("antplus_device_type", "device_type", "local_device_type")
+        and (f.value == "bike_power" or (isinstance(f.value, int) and f.value == 12))
+        for f in frame.fields
+    )
+
+
+def _resolve_power_meter(
+    device_ids: set[str], has_ibike_fields: bool
+) -> str | None:
+    """Pick the power meter that actually fed the `power` field.
+
+    Edge 500 files pair two bike_power devices (an anonymous one and
+    garmin:979), so the identified one is not necessarily the source.
+    The iBike is identified by its record fields; otherwise only tag
+    when exactly one distinct power device exists (modern Magene/Quarq
+    files). Ambiguous files stay NULL (unknown) — `garmin:979` is an
+    Edge 500-era artifact, not a meter identity. `device_ids` holds
+    "mfr:prod" per identified device and "anonymous" per unidentified
+    one, deduplicated (device_info repeats at file start/end).
+    """
+    # Zwift/virtual rides also write grade/time_from_course but pair no
+    # power device; require one so they stay NULL.
+    if has_ibike_fields and device_ids:
+        return "ibike"
+    if len(device_ids) == 1:
+        only = next(iter(device_ids))
+        return only if only != "anonymous" else None
+    return None
+
 try:
     import fitdecode
 except ImportError:
@@ -117,7 +154,8 @@ def _parse_fit_frames(fit_path: "Path", extract_power_meter: bool = False) -> Fi
     max_cadence: float | None = None
     avg_power: float | None = None
     max_power: float | None = None
-    power_meter: str | None = None
+    power_device_ids: set[str] = set()
+    has_ibike_fields = False
 
     def _get_field(frame, name):
         try:
@@ -130,21 +168,18 @@ def _parse_fit_frames(fit_path: "Path", extract_power_meter: bool = False) -> Fi
             if not isinstance(frame, fitdecode.FitDataMessage):
                 continue
 
-            # Extract power meter device info (optional)
-            if extract_power_meter and frame.name == "device_info" and power_meter is None:
-                is_power = False
-                for f in frame.fields:
-                    if f.name in ("antplus_device_type", "device_type", "local_device_type"):
-                        if f.value == "bike_power" or (isinstance(f.value, int) and f.value == 12):
-                            is_power = True
-                if is_power:
-                    mfr = next((f.value for f in frame.fields if f.name == "manufacturer"), None)
-                    prod = next((f.value for f in frame.fields if f.name in ("garmin_product", "product")), None)
-                    # Some power device_info frames (e.g. a second pedal
-                    # sensor) carry no manufacturer/product; keep scanning
-                    # for an identified one instead of tagging "None:None".
-                    if mfr is not None and prod is not None:
-                        power_meter = f"{mfr}:{prod}"
+            # Collect power meter device info (optional); resolved after
+            # the scan, since the first identified device may not be the
+            # one feeding `power` (see _resolve_power_meter).
+            if extract_power_meter and frame.name == "device_info" and _is_power_device(frame):
+                mfr = next((f.value for f in frame.fields if f.name == "manufacturer"), None)
+                prod = next((f.value for f in frame.fields if f.name in ("garmin_product", "product")), None)
+                power_device_ids.add(
+                    f"{mfr}:{prod}" if mfr is not None and prod is not None else "anonymous"
+                )
+            if extract_power_meter and frame.name == "record" and not has_ibike_fields:
+                if _IBIKE_RECORD_FIELDS <= {f.name for f in frame.fields}:
+                    has_ibike_fields = True
 
             # Extract session-level metrics
             if frame.name == "session":
@@ -256,6 +291,12 @@ def _parse_fit_frames(fit_path: "Path", extract_power_meter: bool = False) -> Fi
         max_power = max((v for _, v in power_values), default=None)
     if avg_power is not None and avg_power < 0:
         avg_power = 0.0
+
+    power_meter = (
+        _resolve_power_meter(power_device_ids, has_ibike_fields)
+        if extract_power_meter
+        else None
+    )
 
     return FitParseResult(
         power_values=power_values,
@@ -866,31 +907,29 @@ def extract_power_meters(db_path: str | None = None) -> int:
             continue
 
         try:
+            device_ids: set[str] = set()
+            has_ibike_fields = False
             with fitdecode.FitReader(str(fit_path)) as fit:
                 for frame in fit:
                     if not isinstance(frame, fitdecode.FitDataMessage):
                         continue
-                    if frame.name != "device_info":
-                        continue
-                    is_power = False
-                    for f in frame.fields:
-                        if f.name in ("antplus_device_type", "device_type", "local_device_type"):
-                            if f.value == "bike_power" or (isinstance(f.value, int) and f.value == 12):
-                                is_power = True
-                    if not is_power:
-                        continue
-                    mfr = next((f.value for f in frame.fields if f.name == "manufacturer"), None)
-                    prod = next((f.value for f in frame.fields if f.name in ("garmin_product", "product")), None)
-                    if mfr is None or prod is None:
-                        continue
-                    pm = f"{mfr}:{prod}"
-                    db._exec(
-                        "UPDATE activities SET power_meter = ? WHERE id = ?",
-                        (pm, activity_id),
-                    )
-                    db._commit()
-                    updated += 1
-                    break
+                    if frame.name == "device_info" and _is_power_device(frame):
+                        mfr = next((f.value for f in frame.fields if f.name == "manufacturer"), None)
+                        prod = next((f.value for f in frame.fields if f.name in ("garmin_product", "product")), None)
+                        device_ids.add(
+                            f"{mfr}:{prod}" if mfr is not None and prod is not None else "anonymous"
+                        )
+                    elif frame.name == "record" and not has_ibike_fields:
+                        if _IBIKE_RECORD_FIELDS <= {f.name for f in frame.fields}:
+                            has_ibike_fields = True
+            pm = _resolve_power_meter(device_ids, has_ibike_fields)
+            if pm is not None:
+                db._exec(
+                    "UPDATE activities SET power_meter = ? WHERE id = ?",
+                    (pm, activity_id),
+                )
+                db._commit()
+                updated += 1
         except Exception as e:
             logger.warning(f"Failed to parse {fit_path}: {e}")
 

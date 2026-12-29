@@ -119,6 +119,48 @@ def _deduplicate_samples(rows: list) -> list[float]:
     return values[np.sort(unique_idx)].tolist()
 
 
+def _hr_coherence_bad(p_rows, h_rows, power_w: float, hr_max: float) -> bool:
+    """True when the best 180s power window is implausibly high for the
+    HR recorded in that same window (e.g. 745 W at 137 bpm). Aligned by
+    elapsed second, first sample wins."""
+    if len(p_rows) < 180 or len(h_rows) < 180:
+        return False
+    pw_by_elapsed: dict[float, float] = {}
+    for r in p_rows:
+        pw_by_elapsed.setdefault(float(r["elapsed"]), float(r["value"]))
+    hr_by_elapsed: dict[float, float] = {}
+    for r in h_rows:
+        hr_by_elapsed.setdefault(float(r["elapsed"]), float(r["value"]))
+    pw_elapsed = np.array(sorted(pw_by_elapsed))
+    pw_values = np.array([pw_by_elapsed[t] for t in pw_elapsed])
+    hr_elapsed = np.array(sorted(hr_by_elapsed))
+    hr_values = np.array([hr_by_elapsed[t] for t in hr_elapsed])
+    pw_cumsum = np.insert(np.cumsum(pw_values), 0, 0.0)
+    hr_cumsum = np.insert(np.cumsum(hr_values), 0, 0.0)
+    best_power = 0.0
+    best_hr = None
+    for start in pw_elapsed:
+        end = start + 180
+        lo = np.searchsorted(pw_elapsed, start)
+        hi = np.searchsorted(pw_elapsed, end)
+        if hi - lo < 180:
+            continue
+        mean_power = (pw_cumsum[hi] - pw_cumsum[lo]) / (hi - lo)
+        if mean_power > best_power:
+            hlo = np.searchsorted(hr_elapsed, start)
+            hhi = np.searchsorted(hr_elapsed, end)
+            best_power = mean_power
+            best_hr = (
+                (hr_cumsum[hhi] - hr_cumsum[hlo]) / (hhi - hlo)
+                if hhi > hlo else None
+            )
+    return (
+        best_hr is not None
+        and best_power > power_w
+        and best_hr < hr_max
+    )
+
+
 def run_ingest() -> dict:
     """Fetch and store data from Garmin Connect."""
     logger.info("Starting data ingestion...")
@@ -189,7 +231,9 @@ def run_analyze() -> dict:
         # --- All activities, sorted chronologically ---
         activities = db.get_activities()
 
-        # Filter out excluded power meters
+        # Filter out excluded power meters. Bad-power rides are handled by
+        # the configurable outlier filter below (power_filter.json), not
+        # by hand-maintained ID lists.
         excluded_pm = set()
         pm_config = config.vault_path() / "excluded_power_meters.json"
         if pm_config.exists():
@@ -197,14 +241,61 @@ def run_analyze() -> dict:
                 excluded_pm = set(json.loads(pm_config.read_text()))
             except Exception:
                 logger.debug("Failed to parse excluded_power_meters.json", exc_info=True)
-        if excluded_pm:
-            activity_dicts = [
-                dict(a) for a in activities
-                if a["power_meter"] not in excluded_pm
-            ]
-            logger.info(f"Filtered out {len(activities) - len(activity_dicts)} activities from excluded power meters")
-        else:
-            activity_dicts = [dict(a) for a in activities]
+        activity_dicts = [
+            dict(a) for a in activities
+            if a["power_meter"] not in excluded_pm
+        ]
+        if len(activity_dicts) != len(activities):
+            logger.info(
+                f"Filtered out {len(activities) - len(activity_dicts)} activities "
+                "from excluded power meters"
+            )
+
+        # Configurable bad-power filter (power_filter.json in the vault,
+        # edited from Settings > Power Data Filter). A ride is treated as
+        # bad power data when any check fires: its ride CP exceeds
+        # `factor` x the median of previously accepted ride CPs, its best
+        # 180s window shows implausibly high power at low HR, or (opt-in)
+        # its power source could not be identified from the FIT. Power
+        # metrics are skipped and HR-based TSS is used instead.
+        # Defaults apply when the file is missing.
+        power_filter = {
+            "enabled": True,
+            "ride_cp_outlier_factor": 1.75,
+            "min_prior_rides": 10,
+            "absolute_cp_cap_w": 400.0,
+            "hr_coherence_power_w": 450.0,
+            "hr_coherence_hr": 150.0,
+            "exclude_unidentified": False,
+        }
+        pf_config = config.vault_path() / "power_filter.json"
+        if pf_config.exists():
+            try:
+                loaded = json.loads(pf_config.read_text())
+                if isinstance(loaded, dict):
+                    power_filter.update(loaded)
+            except Exception:
+                logger.debug("Failed to parse power_filter.json", exc_info=True)
+        try:
+            power_filter["ride_cp_outlier_factor"] = float(power_filter["ride_cp_outlier_factor"])
+            power_filter["min_prior_rides"] = int(power_filter["min_prior_rides"])
+            power_filter["absolute_cp_cap_w"] = float(power_filter["absolute_cp_cap_w"])
+            power_filter["hr_coherence_power_w"] = float(power_filter["hr_coherence_power_w"])
+            power_filter["hr_coherence_hr"] = float(power_filter["hr_coherence_hr"])
+            power_filter["enabled"] = bool(power_filter["enabled"])
+            power_filter["exclude_unidentified"] = bool(power_filter["exclude_unidentified"])
+        except (TypeError, ValueError):
+            power_filter = {
+                "enabled": True,
+                "ride_cp_outlier_factor": 1.75,
+                "min_prior_rides": 10,
+                "absolute_cp_cap_w": 400.0,
+                "hr_coherence_power_w": 450.0,
+                "hr_coherence_hr": 150.0,
+                "exclude_unidentified": False,
+            }
+        accepted_ride_cps: list[float] = []
+
         activity_dicts = sorted(activity_dicts, key=lambda a: a.get("start_date", ""))
         # Walk chronologically, building CP over time.
         # CP = max ride_cp from last 90 days (intervals.icu style).
@@ -267,6 +358,7 @@ def run_analyze() -> dict:
             "WHERE m.ride_cp IS NOT NULL "
             "ORDER BY a.start_date"
         ).fetchall()
+        # Excluded IDs' metrics were deleted above, so the pre-fetch is clean.
         ride_cp_by_date: dict[str, float] = {}
         for row in ride_cp_rows:
             d = row["date"]
@@ -321,7 +413,47 @@ def run_analyze() -> dict:
 
             # Compute per-ride CP first (from this ride's PDC only)
             ride_cp_est = estimate_ride_cp(pdc) if pdc is not None else None
+            power_outlier = False
+            if power_filter.get("enabled"):
+                if power_filter.get("exclude_unidentified") and power_samples and not act.get("power_meter"):
+                    logger.warning(
+                        f"Power outlier: {activity_id} power source unidentified; "
+                        "skipping power metrics for this ride"
+                    )
+                    power_outlier = True
+                elif ride_cp_est is not None and ride_cp_est > power_filter["absolute_cp_cap_w"]:
+                    logger.warning(
+                        f"Power outlier: {activity_id} ride_cp {ride_cp_est:.0f} W "
+                        f"> absolute cap {power_filter['absolute_cp_cap_w']:.0f} W; "
+                        "skipping power metrics for this ride"
+                    )
+                    power_outlier = True
+                elif _hr_coherence_bad(
+                    power_rows, hr_rows,
+                    power_filter["hr_coherence_power_w"],
+                    power_filter["hr_coherence_hr"],
+                ):
+                    logger.warning(
+                        f"Power outlier: {activity_id} best 180s power "
+                        f"> {power_filter['hr_coherence_power_w']:.0f} W at HR "
+                        f"< {power_filter['hr_coherence_hr']:.0f} bpm; "
+                        "skipping power metrics for this ride"
+                    )
+                    power_outlier = True
+                elif ride_cp_est is not None and len(accepted_ride_cps) >= power_filter["min_prior_rides"]:
+                    threshold = power_filter["ride_cp_outlier_factor"] * float(np.median(accepted_ride_cps))
+                    if ride_cp_est > threshold:
+                        logger.warning(
+                            f"Power outlier: {activity_id} ride_cp {ride_cp_est:.0f} W "
+                            f"> {power_filter['ride_cp_outlier_factor']}x median of "
+                            f"{len(accepted_ride_cps)} prior rides ({threshold:.0f} W); "
+                            "skipping power metrics for this ride"
+                        )
+                        power_outlier = True
+                if power_outlier:
+                    ride_cp_est = None
             if ride_cp_est is not None:
+                accepted_ride_cps.append(ride_cp_est)
                 db.store_activity_metrics(activity_id, {"ride_cp": ride_cp_est})
 
                 # Update the pre-fetched CP lookup so rolling window sees the new value.
@@ -351,7 +483,7 @@ def run_analyze() -> dict:
                 current_cp = ride_cp_est
             # --- Compute power metrics with current CP ---
             pm_result = None
-            if power_samples and current_cp > 0:
+            if power_samples and current_cp > 0 and not power_outlier:
                 try:
                     pm_result = compute_power_metrics(
                         activity_id, power_samples, duration, current_cp
@@ -400,7 +532,7 @@ def run_analyze() -> dict:
                     logger.warning(f"HR training load failed for {activity_id}: {e}")
 
             # --- Durability ---
-            if power_samples:
+            if power_samples and not power_outlier:
                 try:
                     dp = compute_durability(activity_id, power_samples)
                     durability_results.append(durability_to_dict(dp))
@@ -409,7 +541,7 @@ def run_analyze() -> dict:
 
             # --- Decoupling ---
             dc_result = None
-            if power_samples and hr_samples:
+            if power_samples and hr_samples and not power_outlier:
                 try:
                     dc_result = compute_decoupling(activity_id, power_samples, hr_samples)
                     decoupling_results.append(decoupling_to_dict(dc_result))
@@ -417,7 +549,7 @@ def run_analyze() -> dict:
                     logger.warning(f"Decoupling analysis failed for {activity_id}: {e}")
 
             # --- Thresholds ---
-            if power_samples and dfa_samples:
+            if power_samples and dfa_samples and not power_outlier:
                 try:
                     tr = analyze_thresholds(activity_id, power_samples, dfa_samples)
                     thresholds_results.append(threshold_to_dict(tr))
@@ -426,7 +558,7 @@ def run_analyze() -> dict:
 
             # --- W' estimation ---
             wp_result = None
-            if power_samples:
+            if power_samples and not power_outlier:
                 try:
                     wp_cap = current_w_prime / 1000.0 if current_w_prime > 0 else None
                     wp_result = estimate_w_prime_from_activity(

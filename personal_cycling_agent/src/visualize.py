@@ -2469,7 +2469,8 @@ def _render_garmin_setup():
     st.subheader("Power Meter Filter")
     st.caption(
         "Exclude activities from specific power meters. "
-        "Old power meters (e.g., Garmin Vector) can produce bad data."
+        "The iBike (wind/grade-based power, 2011–2012) and other old "
+        "meters can produce bad data."
     )
 
     # Get unique power meters from DB
@@ -2604,6 +2605,81 @@ def _render_garmin_setup():
         count = extract_power_meters()
         st.success(f"Extracted power meter info for {count} activities.")
         st.rerun()
+
+    # Bad-power filter (power_filter.json in the vault, read by run_analyze).
+    st.markdown("---")
+    st.subheader("Power Data Filter")
+    st.caption(
+        "Skip power metrics for rides whose power data looks bad, using "
+        "HR-based TSS instead. A ride is flagged when its CP estimate "
+        "exceeds the factor × the median of prior rides, when its best "
+        "180s window shows high power at low HR, or (opt-in) when its "
+        "power source could not be identified from the FIT."
+    )
+    import json as _json_pf
+    _pf_defaults = {
+        "enabled": True,
+        "ride_cp_outlier_factor": 1.75,
+        "min_prior_rides": 10,
+        "absolute_cp_cap_w": 400.0,
+        "hr_coherence_power_w": 450.0,
+        "hr_coherence_hr": 150.0,
+        "exclude_unidentified": False,
+    }
+    try:
+        _pf_saved = _json_pf.loads(
+            (config.vault_path() / "power_filter.json").read_text()
+        )
+        if isinstance(_pf_saved, dict):
+            _pf_defaults.update(_pf_saved)
+    except (OSError, ValueError):
+        pass
+    _pf_enabled = st.checkbox(
+        "Enable bad-power filter", value=bool(_pf_defaults["enabled"]),
+        key="pf_enabled",
+    )
+    _pf_cols = st.columns(5)
+    _pf_factor = _pf_cols[0].number_input(
+        "CP outlier factor", min_value=1.1, max_value=5.0, step=0.05,
+        value=float(_pf_defaults["ride_cp_outlier_factor"]), key="pf_factor",
+    )
+    _pf_min_prior = _pf_cols[1].number_input(
+        "Min prior rides", min_value=1, max_value=100, step=1,
+        value=int(_pf_defaults["min_prior_rides"]), key="pf_min_prior",
+    )
+    _pf_cap = _pf_cols[2].number_input(
+        "Absolute CP cap (W)", min_value=100, max_value=2000, step=10,
+        value=float(_pf_defaults["absolute_cp_cap_w"]), key="pf_cap",
+        help="Flag any ride above this CP regardless of history "
+             "(catches bad rides before any baseline exists).",
+    )
+    _pf_hr_power = _pf_cols[3].number_input(
+        "HR-coherence power (W)", min_value=100, max_value=2000, step=10,
+        value=float(_pf_defaults["hr_coherence_power_w"]), key="pf_hr_power",
+    )
+    _pf_hr = _pf_cols[4].number_input(
+        "HR-coherence HR (bpm)", min_value=60, max_value=220, step=1,
+        value=float(_pf_defaults["hr_coherence_hr"]), key="pf_hr",
+    )
+    _pf_unidentified = st.checkbox(
+        "Exclude rides with unidentified power source",
+        value=bool(_pf_defaults["exclude_unidentified"]),
+        key="pf_unidentified",
+        help="Edge 500 files pair two power sensors and the FIT does not "
+             "say which fed `power`; excluding these drops all such rides "
+             "(2011–2020), not just bad ones.",
+    )
+    with open(config.vault_path() / "power_filter.json", "w") as _pf_f:
+        _json_pf.dump({
+            "enabled": _pf_enabled,
+            "ride_cp_outlier_factor": _pf_factor,
+            "min_prior_rides": _pf_min_prior,
+            "absolute_cp_cap_w": _pf_cap,
+            "hr_coherence_power_w": _pf_hr_power,
+            "hr_coherence_hr": _pf_hr,
+            "exclude_unidentified": _pf_unidentified,
+        }, _pf_f, indent=2)
+    st.caption("Saved. Run 'Rebuild Analysis' to apply.")
     db_pm.close()
 
 # ---------------------------------------------------------------------------
