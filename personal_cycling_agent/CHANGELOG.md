@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.20
+
+- Fixed a crash in the new Power Data Filter: float `value` with int `min_value`/`max_value`/`step` raised `StreamlitMixedNumericTypesError` on the Settings page.
+
 ## 1.0.19
 
 - **Configurable bad-power filter (Settings → Power Data Filter)**: rides whose power data looks bad are skipped for power metrics (HR-based TSS instead) when their CP exceeds an absolute cap, exceeds a factor × the median of prior rides, or shows high power at low HR. Replaces hand-maintained exclusion lists; the iBike (wind/grade power, 2011–2012) is now identified by its record fields instead of mis-tagging every Edge 500 ride `garmin:979`.

@@ -2648,17 +2648,17 @@ def _render_garmin_setup():
         value=int(_pf_defaults["min_prior_rides"]), key="pf_min_prior",
     )
     _pf_cap = _pf_cols[2].number_input(
-        "Absolute CP cap (W)", min_value=100, max_value=2000, step=10,
+        "Absolute CP cap (W)", min_value=100.0, max_value=2000.0, step=10.0,
         value=float(_pf_defaults["absolute_cp_cap_w"]), key="pf_cap",
         help="Flag any ride above this CP regardless of history "
              "(catches bad rides before any baseline exists).",
     )
     _pf_hr_power = _pf_cols[3].number_input(
-        "HR-coherence power (W)", min_value=100, max_value=2000, step=10,
+        "HR-coherence power (W)", min_value=100.0, max_value=2000.0, step=10.0,
         value=float(_pf_defaults["hr_coherence_power_w"]), key="pf_hr_power",
     )
     _pf_hr = _pf_cols[4].number_input(
-        "HR-coherence HR (bpm)", min_value=60, max_value=220, step=1,
+        "HR-coherence HR (bpm)", min_value=60.0, max_value=220.0, step=1.0,
         value=float(_pf_defaults["hr_coherence_hr"]), key="pf_hr",
     )
     _pf_unidentified = st.checkbox(
