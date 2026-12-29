@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.18
+
+- **Glitch power samples clamped to 0 W**: FIT record power below 0 or above 2000 W (uint16-wrap glitches like 65505 W, i.e. −31 as int16, from the old Garmin Vector) is now stored as 0 W at parse time, and session `max_power` is recomputed from the cleaned records. Charts and all analytics see the same cleaned values.
+- **"Extract Power Meter Info" always visible**: it was hidden whenever any power meter was already tagged, so older untagged FIT files could never be scanned. Extraction also skips anonymous `device_info` frames instead of tagging activities `"None:None"`.
+
 ## 1.0.17
 
 - **Upload activity files from the browser**: Settings now has an "Upload Activity Files" section accepting `.tcx` and `.fit` files. Uploaded activities are parsed, deduplicated against existing start times, and stored in the vault — no local folders or Garmin sync needed.

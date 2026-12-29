@@ -30,6 +30,12 @@ from src.db.store import CyclingDB
 
 logger = logging.getLogger(__name__)
 
+# Power above this is a sensor glitch / uint16 wrap (e.g. 65505 == -31 as
+# int16), not real watts. Matches the >2000W guard in
+# analytics/power_metrics.py; clamped to 0.0 at parse time so stored
+# streams, charts, and every downstream metric see the same value.
+MAX_PLAUSIBLE_POWER_W = 2000.0
+
 try:
     import fitdecode
 except ImportError:
@@ -134,7 +140,11 @@ def _parse_fit_frames(fit_path: "Path", extract_power_meter: bool = False) -> Fi
                 if is_power:
                     mfr = next((f.value for f in frame.fields if f.name == "manufacturer"), None)
                     prod = next((f.value for f in frame.fields if f.name in ("garmin_product", "product")), None)
-                    power_meter = f"{mfr}:{prod}"
+                    # Some power device_info frames (e.g. a second pedal
+                    # sensor) carry no manufacturer/product; keep scanning
+                    # for an identified one instead of tagging "None:None".
+                    if mfr is not None and prod is not None:
+                        power_meter = f"{mfr}:{prod}"
 
             # Extract session-level metrics
             if frame.name == "session":
@@ -211,7 +221,12 @@ def _parse_fit_frames(fit_path: "Path", extract_power_meter: bool = False) -> Fi
 
             pwr_field = _get_field(frame, "power")
             if pwr_field is not None and pwr_field.value is not None:
-                power_values.append((elapsed, float(pwr_field.value)))
+                pwr = float(pwr_field.value)
+                # Negative power is impossible; >2000W is a uint16-wrap
+                # glitch (65505 == -31 as int16). Both become 0.0.
+                if pwr < 0 or pwr > MAX_PLAUSIBLE_POWER_W:
+                    pwr = 0.0
+                power_values.append((elapsed, pwr))
 
             hr_field = _get_field(frame, "heart_rate")
             if hr_field is not None and hr_field.value is not None:
@@ -232,6 +247,15 @@ def _parse_fit_frames(fit_path: "Path", extract_power_meter: bool = False) -> Fi
                 alt_field = _get_field(frame, "altitude")
             if alt_field is not None and alt_field.value is not None:
                 altitude_values.append((elapsed, float(alt_field.value)))
+
+    # Session max_power comes from the FIT session message and can itself
+    # carry a glitch sample (e.g. 65505). Recompute from the cleaned
+    # record values when available; drop it when there are no records to
+    # recompute from rather than store a known-bad number.
+    if max_power is not None and (max_power < 0 or max_power > MAX_PLAUSIBLE_POWER_W):
+        max_power = max((v for _, v in power_values), default=None)
+    if avg_power is not None and avg_power < 0:
+        avg_power = 0.0
 
     return FitParseResult(
         power_values=power_values,
@@ -857,6 +881,8 @@ def extract_power_meters(db_path: str | None = None) -> int:
                         continue
                     mfr = next((f.value for f in frame.fields if f.name == "manufacturer"), None)
                     prod = next((f.value for f in frame.fields if f.name in ("garmin_product", "product")), None)
+                    if mfr is None or prod is None:
+                        continue
                     pm = f"{mfr}:{prod}"
                     db._exec(
                         "UPDATE activities SET power_meter = ? WHERE id = ?",

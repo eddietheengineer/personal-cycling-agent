@@ -2594,12 +2594,16 @@ def _render_garmin_setup():
                 st.session_state.sync_progress = 0
                 st.rerun()
     else:
-        st.info("No power meter data found. Click 'Extract Power Meter Info' to scan FIT files.")
-        if st.button("Extract Power Meter Info", type="primary", use_container_width=True, key="extract_pm"):
-            from src.ingestion.garmin_pipeline import extract_power_meters
-            count = extract_power_meters()
-            st.success(f"Extracted power meter info for {count} activities.")
-            st.rerun()
+        st.info("No power meter data found. Extract power meter info to scan FIT files.")
+
+    # Always available: already-tagged meters (e.g. the current ones) must
+    # not hide extraction for older, untagged FIT files. extract_power_meters
+    # skips activities that already have a power_meter.
+    if st.button("Extract Power Meter Info", type="primary", use_container_width=True, key="extract_pm"):
+        from src.ingestion.garmin_pipeline import extract_power_meters
+        count = extract_power_meters()
+        st.success(f"Extracted power meter info for {count} activities.")
+        st.rerun()
     db_pm.close()
 
 # ---------------------------------------------------------------------------
