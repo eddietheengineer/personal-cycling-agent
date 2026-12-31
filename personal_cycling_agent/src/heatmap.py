@@ -20,19 +20,39 @@ def build_heatmap_paths(df: pd.DataFrame) -> list[dict]:
     """
     palette = [(49, 54, 149), (69, 117, 180), (116, 173, 209), (255, 255, 191),
                (253, 174, 97), (244, 109, 67), (215, 48, 39), (165, 0, 38)]
+
+    def _first(col, start, idx):
+        """First non-null value of *col* in group[start:idx], or None."""
+        if col not in group:
+            return None
+        for value in group[col].to_numpy()[start:idx]:
+            if value is not None and str(value) != "nan":
+                return str(value)
+        return None
+
     paths = []
     for activity_id, group in df.groupby("activity_id", sort=False):
         lats = group["lat"].to_numpy()
         lons = group["lon"].to_numpy()
         visits = group["visits"].to_numpy()
+        ride_counts = group["ride_count"].to_numpy() if "ride_count" in group else visits
         breaks = group["break_before"].to_numpy() if "break_before" in group else np.zeros(len(group), dtype=bool)
         start = 0
         for idx in range(1, len(group) + 1):
             if idx == len(group) or breaks[idx]:
+                date = _first("date", start, idx)
+                name = _first("activity_name", start, idx)
+                activity_type = _first("activity_type", start, idx)
                 paths.append({
                     "path": [[float(lon), float(lat)] for lon, lat in zip(lons[start:idx], lats[start:idx])],
                     "activity_id": activity_id,
                     "visits": float(visits[start:idx].mean()),
+                    # Distinct rides through this segment's cells, not raw
+                    # GPS samples: the "how many times" number for tooltips.
+                    "ride_count": int(round(float(ride_counts[start:idx].mean()))),
+                    "date": date[:10] if date else None,
+                    "activity_name": name or activity_type or "Activity",
+                    "activity_type": activity_type,
                 })
                 start = idx
     if not paths:

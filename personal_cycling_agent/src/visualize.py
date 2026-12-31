@@ -1601,12 +1601,30 @@ def _load_heatmap_points(db_path, db_mtime_ns, db_size, center_lat, center_lon, 
                  center_lon - lon_delta, center_lon + lon_delta),
             ).fetchall()
             columns = ["lat", "lon", "activity_id"]
+        # Activity metadata for tooltips: date/name/type live in
+        # `activities`, not activity_routes. Guarded: legacy DBs may
+        # lack the table or the migrated activity_name column.
+        activity_meta = {}
+        try:
+            act_cols = {row[1] for row in conn.execute("PRAGMA table_info(activities)")}
+            if {"id", "start_date"} <= act_cols:
+                cols = ["id", "start_date"] + [c for c in ("activity_type", "activity_name") if c in act_cols]
+                for row in conn.execute(
+                    f"SELECT {', '.join(cols)} FROM activities WHERE id IN ({placeholders})",
+                    matching_ids,
+                ):
+                    activity_meta[row[0]] = dict(zip(cols, row))
+        except sqlite3.Error:
+            activity_meta = {}
     finally:
         conn.close()
 
     df = pd.DataFrame(points, columns=columns)
     if "elapsed" not in df:
         df["elapsed"] = None
+    df["date"] = df["activity_id"].map(lambda a: activity_meta.get(a, {}).get("start_date"))
+    df["activity_type"] = df["activity_id"].map(lambda a: activity_meta.get(a, {}).get("activity_type"))
+    df["activity_name"] = df["activity_id"].map(lambda a: activity_meta.get(a, {}).get("activity_name"))
     raw_count = len(df)
     if df.empty:
         return df, 0, len(matching_ids), len(centroids)
@@ -1647,6 +1665,10 @@ def _load_heatmap_points(db_path, db_mtime_ns, db_size, center_lat, center_lon, 
         _cell_lon=(df["lon"] // cell).astype(int),
     )
     df["visits"] = df.groupby(["_cell_lat", "_cell_lon"])["lat"].transform("size")
+    # Distinct rides through each ~220 m cell, unlike `visits` (raw GPS
+    # samples, so one slow ride inflates it). This is the "ridden N×"
+    # number shown in the map tooltip.
+    df["ride_count"] = df.groupby(["_cell_lat", "_cell_lon"])["activity_id"].transform("nunique")
     df = df.drop(columns=["_cell_lat", "_cell_lon"])
     zoom = max(5, min(12, int(round(11 - math.log2(radius_miles / 10)))))
     spacing_m = max(20.0, min(150.0, 100.0 / 2 ** (zoom - 8)))
@@ -1755,6 +1777,7 @@ def _render_map():
     # until the DB changes (a new activity sync bumps its mtime/size),
     # so restarts and reruns don't rebuild it from scratch.
     cache_key = (
+        "v2",  # bump when path_data shape changes (tooltip fields added)
         db_path, stat.st_mtime_ns, stat.st_size,
         round(center_lat, 4), round(center_lon, 4), radius_miles,
     )
@@ -1821,6 +1844,9 @@ def _render_map():
                 "color": "#%02x%02x%02x" % path["color"][:3],
                 "activity_id": path["activity_id"],
                 "visits": path["visits"],
+                "ride_count": path.get("ride_count", 1),
+                "date": path.get("date") or "Unknown date",
+                "activity_name": path.get("activity_name") or "Activity",
             },
             "geometry": {
                 "type": "LineString",
@@ -1843,7 +1869,12 @@ def _render_map():
             "weight": 3,
             "opacity": 0.9,
         },
-        tooltip=folium.Tooltip("Activity {activity_id} — Visits: {visits}"),
+        # GeoJsonTooltip (not folium.Tooltip): only it interpolates
+        # feature properties; a plain Tooltip binds the literal text.
+        tooltip=folium.GeoJsonTooltip(
+            fields=["date", "activity_name", "ride_count"],
+            aliases=["Date", "Ride", "Ridden"],
+        ),
     ).add_to(fmap)
     st.components.v1.html(fmap._repr_html_(), height=600, scrolling=False)
 
