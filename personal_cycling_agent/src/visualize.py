@@ -1578,7 +1578,7 @@ def _load_heatmap_points(db_path, db_mtime_ns, db_size, center_lat, center_lon, 
             if EARTH_RADIUS_KM * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a)) <= radius_km:
                 matching_ids.append(activity_id)
         if not matching_ids:
-            return pd.DataFrame(columns=["lat", "lon", "activity_id", "visits"]), 0, 0, len(centroids)
+            return pd.DataFrame(columns=["lat", "lon", "activity_id", "visits"]), 0, 0, len(centroids), {}
         placeholders = ",".join(["?"] * len(matching_ids))
         try:
             points = conn.execute(
@@ -1608,7 +1608,7 @@ def _load_heatmap_points(db_path, db_mtime_ns, db_size, center_lat, center_lon, 
         try:
             act_cols = {row[1] for row in conn.execute("PRAGMA table_info(activities)")}
             if {"id", "start_date"} <= act_cols:
-                cols = ["id", "start_date"] + [c for c in ("activity_type", "activity_name") if c in act_cols]
+                cols = ["id", "start_date"] + [c for c in ("activity_type", "activity_name", "distance") if c in act_cols]
                 for row in conn.execute(
                     f"SELECT {', '.join(cols)} FROM activities WHERE id IN ({placeholders})",
                     matching_ids,
@@ -1625,16 +1625,17 @@ def _load_heatmap_points(db_path, db_mtime_ns, db_size, center_lat, center_lon, 
     df["date"] = df["activity_id"].map(lambda a: activity_meta.get(a, {}).get("start_date"))
     df["activity_type"] = df["activity_id"].map(lambda a: activity_meta.get(a, {}).get("activity_type"))
     df["activity_name"] = df["activity_id"].map(lambda a: activity_meta.get(a, {}).get("activity_name"))
+    df["distance"] = df["activity_id"].map(lambda a: activity_meta.get(a, {}).get("distance"))
     raw_count = len(df)
     if df.empty:
-        return df, 0, len(matching_ids), len(centroids)
+        return df, 0, len(matching_ids), len(centroids), {}
 
     # Drop impossible coordinates, then isolated GPS spikes: a point far
     # from both neighbours while the neighbours are close to each other
     # is a teleport glitch, not a ride.
     df = df[(df["lat"].abs() <= 90) & (df["lon"].abs() <= 180) & df["lat"].notna() & df["lon"].notna()]
     if df.empty:
-        return df, 0, len(matching_ids), len(centroids)
+        return df, 0, len(matching_ids), len(centroids), {}
     df = df.reset_index(drop=True)
     import numpy as np
 
@@ -1652,7 +1653,7 @@ def _load_heatmap_points(db_path, db_mtime_ns, db_size, center_lat, center_lon, 
     spike = (dist_prev > 500) & (dist_next > 500) & (dist_prev_next <= 500)
     df = df[~spike.fillna(False)].reset_index(drop=True)
     if df.empty:
-        return df, 0, len(matching_ids), len(centroids)
+        return df, 0, len(matching_ids), len(centroids), {}
 
     # Visit density per ~220 m cell, computed on the FULL point set so
     # frequently-ridden roads stand out, then thinned by arc length:
@@ -1669,7 +1670,26 @@ def _load_heatmap_points(db_path, db_mtime_ns, db_size, center_lat, center_lon, 
     # samples, so one slow ride inflates it). This is the "ridden N×"
     # number shown in the map tooltip.
     df["ride_count"] = df.groupby(["_cell_lat", "_cell_lon"])["activity_id"].transform("nunique")
-    df = df.drop(columns=["_cell_lat", "_cell_lon"])
+    # Rides through each cell, from the FULL point set (before thinning
+    # drops points): build_heatmap_paths unions these across a segment's
+    # cells and ranks by ride distance for the top-5 tooltip.
+    cell_rides = {}
+    for (clat, clon), grp in df.groupby(["_cell_lat", "_cell_lon"], sort=False):
+        seen, rides = set(), []
+        for row in grp.to_dict("records"):
+            if row["activity_id"] in seen:
+                continue
+            seen.add(row["activity_id"])
+            dist = row.get("distance")
+            rides.append({
+                "activity_id": row["activity_id"],
+                "date": str(row["date"])[:10] if row.get("date") else None,
+                "activity_name": row.get("activity_name"),
+                "activity_type": row.get("activity_type"),
+                "distance": float(dist) if dist is not None else None,
+            })
+        cell_rides[(int(clat), int(clon))] = rides
+    df = df.rename(columns={"_cell_lat": "cell_lat", "_cell_lon": "cell_lon"})
     zoom = max(5, min(12, int(round(11 - math.log2(radius_miles / 10)))))
     spacing_m = max(20.0, min(150.0, 100.0 / 2 ** (zoom - 8)))
     prev_d = df.groupby("activity_id").shift(1)
@@ -1693,15 +1713,15 @@ def _load_heatmap_points(db_path, db_mtime_ns, db_size, center_lat, center_lon, 
         | (dist_prev_t > 500).fillna(False)
         | (elapsed_delta > 120).fillna(False)
     )
-    return df, raw_count, len(matching_ids), len(centroids)
+    return df, raw_count, len(matching_ids), len(centroids), cell_rides
 
 
 @st.cache_data(show_spinner=False)
-def _heatmap_paths(df):
+def _heatmap_paths(df, cell_rides=None):
     """Build deck.gl PathLayer data from thinned points (cached)."""
     from src.heatmap import build_heatmap_paths
 
-    return build_heatmap_paths(df)
+    return build_heatmap_paths(df, cell_rides=cell_rides)
 
 
 def _map_cache_path():
@@ -1777,7 +1797,7 @@ def _render_map():
     # until the DB changes (a new activity sync bumps its mtime/size),
     # so restarts and reruns don't rebuild it from scratch.
     cache_key = (
-        "v2",  # bump when path_data shape changes (tooltip fields added)
+        "v3",  # bump when path_data shape changes (top-5 rides added)
         db_path, stat.st_mtime_ns, stat.st_size,
         round(center_lat, 4), round(center_lon, 4), radius_miles,
     )
@@ -1789,11 +1809,11 @@ def _render_map():
         n_total = cached["n_total"]
         path_data = cached["path_data"]
     else:
-        df, raw_count, n_activities, n_total = _load_heatmap_points(
+        df, raw_count, n_activities, n_total, cell_rides = _load_heatmap_points(
             db_path, stat.st_mtime_ns, stat.st_size,
             round(center_lat, 4), round(center_lon, 4), radius_miles,
         )
-        path_data = _heatmap_paths(df) if not df.empty else []
+        path_data = _heatmap_paths(df, cell_rides) if not df.empty else []
         if path_data:
             _write_map_cache(cache_key, {
                 "df": df, "raw_count": raw_count,
@@ -1837,6 +1857,15 @@ def _render_map():
     import folium
 
     zoom = max(3, min(16, max(5, min(12, int(round(11 - math.log2(radius_miles / 10))))) + st.session_state.get("map_zoom_offset", 0)))
+    def _top_rides_text(rides):
+        """Top-5 rides as tooltip lines: date — distance, longest first."""
+        lines = []
+        for ride in rides or []:
+            date = ride.get("date") or "Unknown date"
+            dist = ride.get("distance")
+            lines.append(f"{date} — {_format_distance(dist)}" if dist else date)
+        return "<br>".join(lines) or "—"
+
     features = [
         {
             "type": "Feature",
@@ -1845,8 +1874,7 @@ def _render_map():
                 "activity_id": path["activity_id"],
                 "visits": path["visits"],
                 "ride_count": path.get("ride_count", 1),
-                "date": path.get("date") or "Unknown date",
-                "activity_name": path.get("activity_name") or "Activity",
+                "top_rides": _top_rides_text(path.get("rides")),
             },
             "geometry": {
                 "type": "LineString",
@@ -1872,8 +1900,8 @@ def _render_map():
         # GeoJsonTooltip (not folium.Tooltip): only it interpolates
         # feature properties; a plain Tooltip binds the literal text.
         tooltip=folium.GeoJsonTooltip(
-            fields=["date", "activity_name", "ride_count"],
-            aliases=["Date", "Ride", "Ridden"],
+            fields=["ride_count", "top_rides"],
+            aliases=["Ridden", "Top 5 rides"],
         ),
     ).add_to(fmap)
     st.components.v1.html(fmap._repr_html_(), height=600, scrolling=False)

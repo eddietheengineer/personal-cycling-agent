@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.23
+
+- **Map heatmap tooltips list the top 5 rides through a section**: hovering now shows the total ride count plus up to 5 days, ranked by ride distance (longest first) with each ride's distance. The disk cache was version-bumped so stale tooltip data is not reused.
+
 ## 1.0.22
 
 - **Map heatmap tooltips now show when and how often**: hovering a route segment shows its date, ride name, and how many distinct rides passed through that stretch (previously a generic `Activity {id}` label with a raw GPS-sample count). The disk cache was version-bumped so stale tooltip-less data is not reused.
