@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.24
+
+- **Map basemap switched off OpenStreetMap**: the Map page now uses Esri World Street Map (no API key, attribution shown) instead of OSM's volunteer-run tile servers, which blocked the app for exceeding their usage policy.
+
 ## 1.0.23
 
 - **Map heatmap tooltips list the top 5 rides through a section**: hovering now shows the total ride count plus up to 5 days, ranked by ride distance (longest first) with each ride's distance. The disk cache was version-bumped so stale tooltip data is not reused.

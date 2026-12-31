@@ -1883,10 +1883,16 @@ def _render_map():
         }
         for path in path_data
     ]
+    # Esri World Street Map, not OSM's volunteer tile servers
+    # (tile.openstreetmap.org blocks apps that exceed its usage
+    # policy — osm.wiki/blocked). Esri's CDN needs no key; attribution
+    # is required and passed via `attr`. Note {y} precedes {x} in the
+    # Esri tile scheme.
     fmap = folium.Map(
         location=[center_lat, center_lon],
         zoom_start=zoom,
-        tiles="OpenStreetMap",
+        tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}",
+        attr="Tiles (C) Esri -- Source: Esri, DeLorme, NAVTEQ, USGS, Intermap, iPC, NRCAN, Esri Japan, METI, Esri China (Hong Kong), Esri (Thailand), TomTom, 2012",
         prefer_canvas=True,
         control_scale=True,
     )
