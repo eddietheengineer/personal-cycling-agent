@@ -55,3 +55,32 @@ def test_activities_are_separate_paths():
 
 def test_empty_input():
     assert build_heatmap_paths(pd.DataFrame(columns=["lat", "lon", "visits", "activity_id"])) == []
+
+
+def test_tooltip_fields_carry_date_name_and_ride_count():
+    """Paths must carry when/how-many-times info for the map tooltip."""
+    df = pd.DataFrame(
+        [
+            (38.250, -85.75, 12, "a", True, 3, "2024-05-01 07:30:00", "Morning Ride", "cycling"),
+            (38.251, -85.75, 12, "a", False, 3, "2024-05-01 07:30:00", "Morning Ride", "cycling"),
+            (38.250, -85.75, 4, "b", True, 1, "2024-06-02 18:00:00", None, "cycling"),
+        ],
+        columns=["lat", "lon", "visits", "activity_id", "break_before",
+                 "ride_count", "date", "activity_name", "activity_type"],
+    )
+    paths = build_heatmap_paths(df)
+    assert paths[0]["date"] == "2024-05-01"
+    assert paths[0]["activity_name"] == "Morning Ride"
+    assert paths[0]["ride_count"] == 3  # distinct rides, not visits=12 samples
+    # Missing name falls back to the activity type, not the opaque id.
+    assert paths[1]["activity_name"] == "cycling"
+    assert paths[1]["ride_count"] == 1
+
+
+def test_tooltip_fields_default_without_metadata_columns():
+    """Legacy callers without date/ride_count columns still build paths."""
+    df = _df([(38.25, -85.75, 2, "garmin_1", True)])
+    (path,) = build_heatmap_paths(df)
+    assert path["date"] is None
+    assert path["activity_name"] == "Activity"
+    assert path["ride_count"] == 2  # falls back to visits

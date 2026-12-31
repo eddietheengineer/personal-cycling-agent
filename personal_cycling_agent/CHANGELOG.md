@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.22
+
+- **Map heatmap tooltips now show when and how often**: hovering a route segment shows its date, ride name, and how many distinct rides passed through that stretch (previously a generic `Activity {id}` label with a raw GPS-sample count). The disk cache was version-bumped so stale tooltip-less data is not reused.
+
 ## 1.0.21
 
 - Fixed stale outlier rows surviving the bad-power filter: flagged rides now have their old `activity_metrics` row deleted (and their stale `ride_cp` purged from the rolling 90-day CP window), so Trends no longer keeps plotting 500+ W CP peaks after a rebuild.
