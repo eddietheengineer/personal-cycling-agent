@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.25
+
+- **Map tile demand reduced**: the rendered map HTML is now cached across Streamlit reruns, and the tile layer fetches only when panning stops (`updateWhenIdle`), keeps tiles in a larger buffer, and caps zoom at 15. Esri tiles are already browser-cached for 24 hours; a server-side tile proxy is not possible under HA ingress (single Streamlit port, no custom routes).
+
 ## 1.0.24
 
 - **Map basemap switched off OpenStreetMap**: the Map page now uses Esri World Street Map (no API key, attribution shown) instead of OSM's volunteer-run tile servers, which blocked the app for exceeding their usage policy.

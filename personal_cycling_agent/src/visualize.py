@@ -1758,6 +1758,53 @@ def _write_map_cache(key, payload):
         pass
 
 
+@st.cache_data(show_spinner=False)
+def _folium_map_html(center_lat, center_lon, zoom, features):
+    """Render the heatmap map to HTML, cached on (center, zoom, features).
+
+    Streamlit reruns the whole script on every widget interaction; without
+    this, each rerun rebuilt the Folium map and re-embedded the full
+    GeoJSON, churning the iframe. Tiles themselves are fetched by the
+    browser directly from Esri (Cache-Control: max-age=86400, so the
+    browser HTTP cache serves revisits for 24h) — a server-side tile
+    proxy is not possible here: HA ingress exposes only Streamlit's
+    port and Streamlit has no custom HTTP routes. The levers that do
+    cut tile demand are below: updateWhenIdle (no tile fetches while
+    panning), keepBuffer (tiles retained when panning back), and a
+    maxZoom cap (tile count quadruples per zoom level).
+    """
+    import folium
+
+    fmap = folium.Map(
+        location=[center_lat, center_lon],
+        zoom_start=zoom,
+        tiles=folium.TileLayer(
+            tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}",
+            attr="Tiles (C) Esri -- Source: Esri, DeLorme, NAVTEQ, USGS, Intermap, iPC, NRCAN, Esri Japan, METI, Esri China (Hong Kong), Esri (Thailand), TomTom, 2012",
+            updateWhenIdle=True,
+            keepBuffer=4,
+            maxZoom=15,
+        ),
+        prefer_canvas=True,
+        control_scale=True,
+    )
+    folium.GeoJson(
+        {"type": "FeatureCollection", "features": features},
+        style_function=lambda f: {
+            "color": f["properties"]["color"],
+            "weight": 3,
+            "opacity": 0.9,
+        },
+        # GeoJsonTooltip (not folium.Tooltip): only it interpolates
+        # feature properties; a plain Tooltip binds the literal text.
+        tooltip=folium.GeoJsonTooltip(
+            fields=["ride_count", "top_rides"],
+            aliases=["Ridden", "Top 5 rides"],
+        ),
+    ).add_to(fmap)
+    return fmap._repr_html_()
+
+
 def _render_map():
     """Render a map tab with heatmap of route activity."""
     import math
@@ -1854,9 +1901,7 @@ def _render_map():
     # points as one GeoJSON layer, so pan/zoom stays fast at full
     # resolution, like Strava's heatmap and Jonathan O'Keeffe's
     # polyline map. Double-click / scroll-wheel zoom work natively.
-    import folium
-
-    zoom = max(3, min(16, max(5, min(12, int(round(11 - math.log2(radius_miles / 10))))) + st.session_state.get("map_zoom_offset", 0)))
+    zoom = max(3, min(15, max(5, min(12, int(round(11 - math.log2(radius_miles / 10))))) + st.session_state.get("map_zoom_offset", 0)))
     def _top_rides_text(rides):
         """Top-5 rides as tooltip lines: date — distance, longest first."""
         lines = []
@@ -1883,34 +1928,15 @@ def _render_map():
         }
         for path in path_data
     ]
-    # Esri World Street Map, not OSM's volunteer tile servers
+    # Basemap: Esri World Street Map, not OSM's volunteer tile servers
     # (tile.openstreetmap.org blocks apps that exceed its usage
     # policy — osm.wiki/blocked). Esri's CDN needs no key; attribution
-    # is required and passed via `attr`. Note {y} precedes {x} in the
-    # Esri tile scheme.
-    fmap = folium.Map(
-        location=[center_lat, center_lon],
-        zoom_start=zoom,
-        tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}",
-        attr="Tiles (C) Esri -- Source: Esri, DeLorme, NAVTEQ, USGS, Intermap, iPC, NRCAN, Esri Japan, METI, Esri China (Hong Kong), Esri (Thailand), TomTom, 2012",
-        prefer_canvas=True,
-        control_scale=True,
+    # is required and passed via `attr` in _folium_map_html. Note {y}
+    # precedes {x} in the Esri tile scheme.
+    st.components.v1.html(
+        _folium_map_html(center_lat, center_lon, zoom, features),
+        height=600, scrolling=False,
     )
-    folium.GeoJson(
-        {"type": "FeatureCollection", "features": features},
-        style_function=lambda f: {
-            "color": f["properties"]["color"],
-            "weight": 3,
-            "opacity": 0.9,
-        },
-        # GeoJsonTooltip (not folium.Tooltip): only it interpolates
-        # feature properties; a plain Tooltip binds the literal text.
-        tooltip=folium.GeoJsonTooltip(
-            fields=["ride_count", "top_rides"],
-            aliases=["Ridden", "Top 5 rides"],
-        ),
-    ).add_to(fmap)
-    st.components.v1.html(fmap._repr_html_(), height=600, scrolling=False)
 
 
 def _render_profile():
